@@ -1,6 +1,17 @@
 // ============================================================================
-// SPImulaDOR — Full GaitController, Odometry & Ground-Truth Slip Auditor
-// Mirrors SPInal-cDOR/src/gait_controller.cpp (50 Hz / 20 ms tick) + Para-RAID
+// SPImulaDOR — Honest Foot-Driven Gait Engine & Odometry vs Reality Auditor
+//
+// Core Principle:
+//   1. Firmware controller (50 Hz / 20 ms tick) computes joint commands (phi, alpha, beta)
+//      purely from internal state, and hardware servo emulation produces actualAngles.
+//   2. Forward kinematics eq. (3.2) computes the exact 3D foot positions in Body Frame K.
+//   3. Planted stance feet are anchored to the World Floor (y_world = 0) at their exact
+//      touchdown coordinates.
+//   4. The robot body's TRUE 6-DOF World Pose (X, Y, Z, roll, pitch, psi) is NOT driven
+//      by target velocities — it is solved strictly from the planted stance feet pushing
+//      against their floor anchors (solveFootDrivenBodyPose)!
+//   5. Controller's internal step odometry (expectedOdomPose) is tracked separately so
+//      the user can directly compare "commanded/expected trajectory" vs "actual foot-pushed trajectory"!
 // ============================================================================
 
 import {
@@ -22,15 +33,17 @@ import {
   swingLiftSin2,
   forwardKinematicsLeg,
   legToBody,
-  bodyToLeg,
   getNeutralFootBody,
   getTangentVector,
   solvePlanarIK,
-  inverseKinematicsLeg,
   emulateHardwareServos,
   computeLegJacobian,
   solveLegSteerAndSweep,
   solveLeastSquaresBodyTwist,
+  solveFootDrivenBodyPose,
+  rotateBodyToWorldVec,
+  computePlanarReachabilityLoop,
+  computeTrueRadialBoundsAtY,
 } from './kinematics.js';
 
 export const MOTION_MODE = {
@@ -59,14 +72,16 @@ export class SpidorSimulatorEngine {
       hipOffsetX: DEFAULT_CHASSIS.hipOffsetX,
       hipOffsetZ: DEFAULT_CHASSIS.hipOffsetZ,
       bodyThicknessY: DEFAULT_CHASSIS.bodyThicknessY,
-      // Toggle whether velocity decomposition eq. (4.3) uses visual hip offsets or firmware's 0,0 hip offsets
+      // Note: in actual firmware SPInal-cDOR/include/config.h, HIP_OFFSET_X = 0, HIP_OFFSET_Z = 0.
+      // Default to matching physical hip offsets, with a checkbox to test firmware's 0-offset behavior.
       firmwareZeroHipInMath: false,
+      maxSteerPhiRad: KINEMATICS_CONSTANTS.MAX_STEER_PHI, // 0.40 rad (~22.9 deg) from config.h
     };
 
     this.legs = buildLegConfigs(this.chassisParams.hipOffsetX, this.chassisParams.hipOffsetZ);
     this.mathLegs = buildLegConfigs(this.chassisParams.hipOffsetX, this.chassisParams.hipOffsetZ);
 
-    // Ablation / Research switches so the user can test every formula from the article!
+    // Ablation / Research switches
     this.ablations = {
       chordCompensation: true,     // eq. (5.9) 1 / cos(phi_ход)
       trapezoidSwing: true,        // eq. (5.6) 3-phase trapezoid vs legacy sin^2(pi*u)
@@ -97,15 +112,16 @@ export class SpidorSimulatorEngine {
 
     this.targetTwist = { vx: 0.0, vz: 0.0, omega: 0.0 };
     this.currentTwist = { vx: 0.0, vz: 0.0, omega: 0.0 };
-    this.effectiveTwist = { vx: 0.0, vz: 0.0, omega: 0.0 };
+    this.effectiveTwist = { vx: 0.0, vz: 0.0, omega: 0.0 }; // Controller's expected u_eff = lambda * u
+    this.realizedTwistBody = { vx: 0.0, vz: 0.0, omega: 0.0 }; // ACTUAL body velocity produced by legs pushing on floor!
 
-    // 6-DOF Body Pose (dx, dy, dz in mm; roll, pitch, yaw in rad)
+    // 6-DOF Body Pose command (sent to controller eq. 736)
     this.bodyPose = { dx: 0.0, dy: 0.0, dz: 0.0, roll: 0.0, pitch: 0.0, yaw: 0.0 };
 
     // GOTO_DELTA state
     this.gotoState = { remDxMm: 0.0, remDzMm: 0.0, remDpsiRad: 0.0, maxVMms: 80.0, targetWorld: null };
 
-    // Hybrid / Incompatible vector test state (Theorem 1 & Prop. 2)
+    // Direct / Incompatible leg vector mode
     this.directLegMask = 0x0F;
     this.directMode = DIRECT_LEG_MODE.VEL_VECTOR;
     this.directVectors = [
@@ -117,19 +133,30 @@ export class SpidorSimulatorEngine {
     this.incompatibleTestActive = false;
     this.lsqResult = null;
 
-    // World pose in Right-Handed Floor Frame O:
-    // +X = right (at heading=0), +Y = up, +Z = forward (at heading=0), psi > 0 = CCW turn left (from +Z toward -X)
+    // TRUE 6-DOF World Pose of Chassis Pole K solved strictly from planted feet!
     this.worldPose = {
-      x: 0.0,   // mm
-      y: -KINEMATICS_CONSTANTS.HOME_Y, // 80 mm body center height above y_floor = 0
-      z: 0.0,   // mm
-      psi: 0.0, // rad (+CCW around +Y)
+      x: 0.0,
+      y: -KINEMATICS_CONSTANTS.HOME_Y,
+      z: 0.0,
+      roll: 0.0,
+      pitch: 0.0,
+      psi: 0.0,
     };
-    this.bodyTrail = [{ x: 0, z: 0 }];
 
-    // Per-leg internal state & telemetry
+    // Controller's internal dead-reckoning odometry (what MCU thinks its pose is)
+    this.expectedOdomPose = {
+      x: 0.0,
+      z: 0.0,
+      psi: 0.0,
+    };
+
+    this.bodyTrail = [{ x: 0, z: 0 }];
+    this.expectedTrail = [{ x: 0, z: 0 }];
+
     this.steerState = [];
     this.legTelemetry = [];
+    this.workspaceEnvelopes = [];
+
     this.history = {
       maxPoints: 220,
       t: [],
@@ -143,7 +170,8 @@ export class SpidorSimulatorEngine {
     };
 
     this._initLegStates();
-    this.applyStaticPose();
+    this._rebuildWorkspaceEnvelopes();
+    this._plantAllFeetAtNeutralAndSolve();
   }
 
   _initLegStates() {
@@ -154,7 +182,7 @@ export class SpidorSimulatorEngine {
       swingStartPhi: 0.0,
       lastPhiCmd: 0.0,
       inSwing: false,
-      anchorWorld: null, // World (x, y, z) where the foot touched down at start of stance!
+      anchorWorld: null, // Fixed world floor coordinate (x, 0, z) while foot is in stance!
       footTrail: [],
     }));
 
@@ -181,8 +209,10 @@ export class SpidorSimulatorEngine {
       comShiftR: 0,
       transferVelBody: { x: 0, z: 0 },
       relVelBody: { x: 0, z: 0 },
+      actualPushVelBody: { x: 0, z: 0 }, // Actual physical velocity of foot in body frame from finite difference!
       fkLeg: null,
       jointsBody: null,
+      prevFootBody: null,
       jointsWorld: null,
       anchorWorld: null,
       slipVectorWorld: { x: 0, z: 0 },
@@ -192,25 +222,54 @@ export class SpidorSimulatorEngine {
     }));
   }
 
-  updateChassisDimensions(hipOffsetX, hipOffsetZ, firmwareZeroHipInMath = this.chassisParams.firmwareZeroHipInMath) {
+  _rebuildWorkspaceEnvelopes() {
+    this.workspaceEnvelopes = this.legs.map((cfg) =>
+      computePlanarReachabilityLoop(cfg, this.ablations.hardwareServoClamp, 26)
+    );
+  }
+
+  // Establish initial neutral home anchors on y=0 around current (x, z, psi) and solve exact 6-DOF pose
+  _plantAllFeetAtNeutralAndSolve() {
+    // Compute neutral FK in body frame first
+    this._computeStaticLegKinematics();
+
+    const cPsi = Math.cos(this.worldPose.psi);
+    const sPsi = Math.sin(this.worldPose.psi);
+    for (let leg = 0; leg < 4; leg++) {
+      const fb = this.legTelemetry[leg].jointsBody.foot;
+      this.steerState[leg].inSwing = false;
+      // Place anchor on floor y = 0 directly beneath neutral home stance at current (x, z, psi)
+      const homeNeutral = getNeutralFootBody(this.legs[leg], this.steerState[leg].currPhi0);
+      this.steerState[leg].anchorWorld = {
+        x: this.worldPose.x + (homeNeutral.x * cPsi - homeNeutral.z * sPsi),
+        y: 0.0,
+        z: this.worldPose.z + (homeNeutral.x * sPsi + homeNeutral.z * cPsi),
+      };
+      this.legTelemetry[leg].prevFootBody = { ...fb };
+    }
+
+    this._solveBodyFromStanceFeet(null);
+    this._refreshWorldPositionsAndSlip();
+  }
+
+  updateChassisDimensions(
+    hipOffsetX,
+    hipOffsetZ,
+    firmwareZeroHipInMath = this.chassisParams.firmwareZeroHipInMath,
+    maxSteerPhiRad = this.chassisParams.maxSteerPhiRad
+  ) {
     this.chassisParams.hipOffsetX = hipOffsetX;
     this.chassisParams.hipOffsetZ = hipOffsetZ;
     this.chassisParams.firmwareZeroHipInMath = firmwareZeroHipInMath;
+    this.chassisParams.maxSteerPhiRad = maxSteerPhiRad;
 
     this.legs = buildLegConfigs(hipOffsetX, hipOffsetZ);
     const mathHx = firmwareZeroHipInMath ? 0.0 : hipOffsetX;
     const mathHz = firmwareZeroHipInMath ? 0.0 : hipOffsetZ;
     this.mathLegs = buildLegConfigs(mathHx, mathHz);
 
-    // Re-anchor stance feet cleanly to avoid false jump slip when resizing chassis
-    for (const s of this.steerState) {
-      s.anchorWorld = null;
-    }
-    if (this.mode === MOTION_MODE.IDLE) {
-      this.applyStaticPose();
-    } else {
-      this._refreshAllKinematicsOnly();
-    }
+    this._rebuildWorkspaceEnvelopes();
+    this._plantAllFeetAtNeutralAndSolve();
   }
 
   setGaitPreset(gaitKey) {
@@ -249,6 +308,8 @@ export class SpidorSimulatorEngine {
       Math.abs(this.targetTwist.omega) > 1e-3;
 
     if (nonZero) {
+      // Make sure currently grounded feet have valid floor anchors before starting motion
+      this._ensureStanceAnchorsInitialized();
       this.mode = MOTION_MODE.TWIST;
     } else if (this.mode === MOTION_MODE.TWIST || this.mode === MOTION_MODE.GOTO_DELTA) {
       this.mode = MOTION_MODE.STOPPING;
@@ -257,21 +318,17 @@ export class SpidorSimulatorEngine {
 
   setGotoDelta(dxMm, dzMm, dpsiRad, maxVMms = 80.0) {
     this.incompatibleTestActive = false;
+    this._ensureStanceAnchorsInitialized();
     this.gotoState.remDxMm = dxMm;
     this.gotoState.remDzMm = dzMm;
     this.gotoState.remDpsiRad = dpsiRad;
     this.gotoState.maxVMms = clamp(maxVMms, 15.0, GAIT_LIMITS.MAX_VZ_MMS);
 
-    // Compute target marker in World Frame for 3D visualization
     const c = Math.cos(this.worldPose.psi);
     const s = Math.sin(this.worldPose.psi);
-    // In RH basis (e_x, e_z, e_y) with +psi CCW from +X toward +Z:
-    // e_x(psi) = (cos psi, 0, sin psi),  e_z(psi) = (-sin psi, 0, cos psi)
-    const worldX = this.worldPose.x + dxMm * c - dzMm * s;
-    const worldZ = this.worldPose.z + dxMm * s + dzMm * c;
     this.gotoState.targetWorld = {
-      x: worldX,
-      z: worldZ,
+      x: this.worldPose.x + dxMm * c - dzMm * s,
+      z: this.worldPose.z + dxMm * s + dzMm * c,
       psi: this.worldPose.psi + dpsiRad,
     };
 
@@ -299,6 +356,9 @@ export class SpidorSimulatorEngine {
     this.targetTwist = { vx: 0, vz: 0, omega: 0 };
     this.currentTwist = { vx: 0, vz: 0, omega: 0 };
     this.effectiveTwist = { vx: 0, vz: 0, omega: 0 };
+    this.realizedTwistBody = { vx: 0, vz: 0, omega: 0 };
+
+    this._ensureStanceAnchorsInitialized();
 
     for (let leg = 0; leg < 4; leg++) {
       const cmd = {
@@ -307,28 +367,26 @@ export class SpidorSimulatorEngine {
         beta: arr[leg * 3 + 2] * DEG2RAD,
       };
       this.steerState[leg].inSwing = false;
-      this.steerState[leg].anchorWorld = null;
       this._commitLegAngles(leg, cmd, IK_STATUS.OK);
     }
-    this._autoGroundHeightFromStance();
+
+    // Solve true 6-DOF chassis tilt/height directly from the 4 feet resting on their floor anchors!
+    this._solveBodyFromStanceFeet(null);
     this._refreshWorldPositionsAndSlip();
   }
 
-  // Theorem 1 & Proposition 2 Demo Mode: feed arbitrary independent foot relative velocity vectors v_i^{(k)}!
   setIncompatibleFootVectors(vectorsBodyRelMms) {
-    // vectorsBodyRelMms: array of 4 { vx, vz } relative foot velocities in body frame
     this.incompatibleTestActive = true;
+    this._ensureStanceAnchorsInitialized();
     this.mode = MOTION_MODE.DIRECT_LEGS;
     this.directLegMask = 0x0F;
     this.directMode = DIRECT_LEG_MODE.VEL_VECTOR;
     for (let i = 0; i < 4; i++) {
-      // Transfer velocity w_i = -v_i^{(k)}
       this.directVectors[i] = {
         x: -(vectorsBodyRelMms[i]?.vx ?? 0),
         y: 0,
         z: -(vectorsBodyRelMms[i]?.vz ?? 0),
       };
-      this.steerState[i].anchorWorld = null;
     }
   }
 
@@ -339,17 +397,28 @@ export class SpidorSimulatorEngine {
     this.gotoState.remDpsiRad = 0;
     this.gotoState.targetWorld = null;
 
-    if (immediate || this.mode === MOTION_MODE.DIRECT_LEGS || this.mode === MOTION_MODE.POSE_ANGLES || this.mode === MOTION_MODE.IDLE) {
+    if (
+      immediate ||
+      this.mode === MOTION_MODE.DIRECT_LEGS ||
+      this.mode === MOTION_MODE.POSE_ANGLES ||
+      this.mode === MOTION_MODE.IDLE
+    ) {
       this.incompatibleTestActive = false;
       this.currentTwist = { vx: 0, vz: 0, omega: 0 };
       this.effectiveTwist = { vx: 0, vz: 0, omega: 0 };
+      this.realizedTwistBody = { vx: 0, vz: 0, omega: 0 };
       this.mode = MOTION_MODE.IDLE;
       this.workspaceClamped = false;
       this.lambda = 1.0;
-      for (const s of this.steerState) {
+      for (let leg = 0; leg < 4; leg++) {
+        const s = this.steerState[leg];
         s.inSwing = false;
         s.lastPhiCmd = s.currPhi0;
-        s.anchorWorld = null;
+        // Re-lock current foot projection on floor as stance anchor
+        if (this.legTelemetry[leg].jointsWorld) {
+          const fw = this.legTelemetry[leg].jointsWorld.foot;
+          s.anchorWorld = { x: fw.x, y: 0.0, z: fw.z };
+        }
       }
       this.applyStaticPose();
     } else {
@@ -363,6 +432,7 @@ export class SpidorSimulatorEngine {
     this.targetTwist = { vx: 0, vz: 0, omega: 0 };
     this.currentTwist = { vx: 0, vz: 0, omega: 0 };
     this.effectiveTwist = { vx: 0, vz: 0, omega: 0 };
+    this.realizedTwistBody = { vx: 0, vz: 0, omega: 0 };
     this.bodyPose = { dx: 0, dy: 0, dz: 0, roll: 0, pitch: 0, yaw: 0 };
     this.gotoState = { remDxMm: 0, remDzMm: 0, remDpsiRad: 0, maxVMms: 80, targetWorld: null };
     this.phase = 0.0;
@@ -376,9 +446,14 @@ export class SpidorSimulatorEngine {
       x: 0.0,
       y: -KINEMATICS_CONSTANTS.HOME_Y,
       z: 0.0,
+      roll: 0.0,
+      pitch: 0.0,
       psi: 0.0,
     };
+    this.expectedOdomPose = { x: 0.0, z: 0.0, psi: 0.0 };
+
     this.bodyTrail = [{ x: 0, z: 0 }];
+    this.expectedTrail = [{ x: 0, z: 0 }];
 
     this.history.t = [];
     for (let i = 0; i < 4; i++) {
@@ -392,76 +467,60 @@ export class SpidorSimulatorEngine {
     this.history.lambda = [];
 
     this._initLegStates();
-    this.applyStaticPose();
+    this._rebuildWorkspaceEnvelopes();
+    this._plantAllFeetAtNeutralAndSolve();
   }
 
-  // Transform a point in Body Frame K (with visual 6-DOF bodyPose visualization) to World Frame O
-  // Right-handed basis (e_x, e_z, e_y): e_x x e_z = e_y.
-  // Rotation by +psi around +e_y maps:
-  //   e_x ->  cos(psi)*i_x + sin(psi)*i_z
-  //   e_z -> -sin(psi)*i_x + cos(psi)*i_z
-  // Check: at r_body = (0, 0, z) and dpsi > 0, dx_world = -z * dpsi < 0 (turns left toward -X!).
-  // Matches eq. (2.1): omega x r = (-omega * z) e_x + (omega * x) e_z!
+  _ensureStanceAnchorsInitialized() {
+    for (let leg = 0; leg < 4; leg++) {
+      const st = this.steerState[leg];
+      if (!st.inSwing && !st.anchorWorld && this.legTelemetry[leg].jointsWorld) {
+        const fw = this.legTelemetry[leg].jointsWorld.foot;
+        st.anchorWorld = { x: fw.x, y: 0.0, z: fw.z };
+      }
+    }
+  }
+
+  // Pure rigid-body transformation from Body Frame K to World Frame O using solved worldPose!
+  // Notice: NO fake bodyPose offsets are added here! If bodyPose commands legs to extend/retract,
+  // solveFootDrivenBodyPose() NATURALLY tilts and shifts worldPose (x, y, z, roll, pitch, psi)!
   bodyToWorldPoint(ptBody) {
-    // Include body 6-DOF visual orientation & translation relative to world stance frame
-    const { dx, dy, dz, roll, pitch, yaw } = this.bodyPose;
-
-    // Rotate body local point by small roll (around Z), pitch (around X), yaw (around Y)
-    // Wait: in GaitController, legs are commanded in opposite direction (-dx, -dy, -dz, -roll, -pitch, -yaw)
-    // so that planted feet stay fixed on the floor while the chassis shifts/tilts by (+dx, +dy, +dz, +roll, +pitch, +yaw)!
-    const cr = Math.cos(roll), sr = Math.sin(roll);
-    const cp = Math.cos(pitch), sp = Math.sin(pitch);
-    const cy = Math.cos(yaw), sy = Math.sin(yaw);
-
-    // Apply pitch (about +X: z -> z*cp - y*sp? Let's check eq. 736 of article!)
-    // In article eq. (736):
-    // y_{n,i} = (y_{k,i} - dy)*cos(gamma)*cos(theta) - (x_{k,i} - dx)*sin(gamma) + (z_{k,i} - dz)*sin(theta)
-    // phi_{kom,i} = phi_i - psi_k.
-    // For a foot at (x_i, HOME_Y, z_i) to remain at y_world = 0 when body tilts by (gamma, theta, psi_k) and shifts by (dx, dy, dz):
-    // Let's make sure the chassis transform is the exact rigid inverse of eq. (736) so static 6-DOF pose keeps feet glued to y_world = 0!
-    // In eq. (736): foot_y_in_tilted_body = (HOME_Y - dy)*cr*cp - (x - dx)*sr + (z - dz)*sp.
-    // Therefore, a point p_tilted in the tilted chassis maps to the un-tilted stance frame via:
-    //   y_stance = dy + p_tilted.y * cr * cp + p_tilted.x * sr - p_tilted.z * sp (to first/exact order).
-    // Let's use the exact 3D orthogonal rotation matrix R_pose = R_y(yaw) * R_z(roll) * R_x(-pitch):
-    // Let's check R_z(roll) in (x, y, z): if roll > 0 lifts left/lowers right or lifts right:
-    // In eq. (736), when roll (gamma) > 0 and x > 0 (right side), y_{n,i} decreases (becomes more negative, e.g. -80 - x*sin(gamma) = -90 mm),
-    // meaning the right leg extends DOWNWARD, so the right side of the chassis goes UP!
-    // Let's verify: right side (x > 0) going UP means y_chassis(x) = y_0 + x * sin(gamma).
-    // And for pitch (theta) > 0 and z > 0 (front), y_{n,i} increases (-80 + z*sin(theta) = -70 mm),
-    // meaning the front leg retracts UPWARD, so the front nose of the chassis pitches DOWN (or rear goes up): y_chassis(z) = y_0 - z * sin(theta).
-    // And for yaw (psi_k) > 0: phi_{kom,i} = phi_i - psi_k. For right leg, z_k = R*sin(phi), so decreasing phi moves foot backward (-z), meaning chassis yaws +CCW!
-    // Let's construct the exact orthogonal 3D rotation R_pose matching all three signs!
-    //   1) Roll gamma around +Z (right-hand rule x -> y: x'=x*cr - y*sr, y'=x*sr + y*cr => at y=0, y' = +x*sr! Exact match!)
-    //   2) Pitch theta around +X (right-hand rule y -> z: y'=y*cp - z*sp, z'=y*sp + z*cp => wait: around +X in RH (e_x, e_z, e_y), e_z x e_y = -e_x, so e_y x e_z = +e_x. At y=0, y' = -z*sp! Exact match!)
-    //   3) Yaw psi_k around +Y (CCW: x'=x*cy - z*sy, z'=x*sy + z*cy! Exact match!)
-
-    // Step 1: Roll around Z
-    const x1 = ptBody.x * cr - ptBody.y * sr;
-    const y1 = ptBody.x * sr + ptBody.y * cr;
-    const z1 = ptBody.z;
-
-    // Step 2: Pitch around X
-    const x2 = x1;
-    const y2 = y1 * cp - z1 * sp;
-    const z2 = y1 * sp + z1 * cp;
-
-    // Step 3: Yaw around Y (+CCW) + bodyPose translation (dx, dy, dz)
-    const xStance = dx + (x2 * cy - z2 * sy);
-    const yStance = dy + y2;
-    const zStance = dz + (x2 * sy + z2 * cy);
-
-    // Step 4: Transform from Robot Stance Frame to World Floor Frame O using worldPose (x, y, z, psi)
-    const cPsi = Math.cos(this.worldPose.psi);
-    const sPsi = Math.sin(this.worldPose.psi);
-
+    const r = rotateBodyToWorldVec(ptBody, this.worldPose.roll, this.worldPose.pitch, this.worldPose.psi);
     return {
-      x: this.worldPose.x + (xStance * cPsi - zStance * sPsi),
-      y: this.worldPose.y + yStance,
-      z: this.worldPose.z + (xStance * sPsi + zStance * cPsi),
+      x: this.worldPose.x + r.x,
+      y: this.worldPose.y + r.y,
+      z: this.worldPose.z + r.z,
     };
   }
 
-  // Transform a 2D horizontal vector (vx, vz) in Robot Stance Frame to World Frame O
+  // Inverse rigid-body transformation from World Frame O to Body Frame K
+  worldToBodyPoint(ptWorld) {
+    const dx = ptWorld.x - this.worldPose.x;
+    const dy = ptWorld.y - this.worldPose.y;
+    const dz = ptWorld.z - this.worldPose.z;
+
+    const cr = Math.cos(this.worldPose.roll), sr = Math.sin(this.worldPose.roll);
+    const cp = Math.cos(this.worldPose.pitch), sp = Math.sin(this.worldPose.pitch);
+    const cy = Math.cos(this.worldPose.psi), sy = Math.sin(this.worldPose.psi);
+
+    // Inverse of step 3 (Yaw around +Y):
+    const x2 =  dx * cy + dz * sy;
+    const y2 =  dy;
+    const z2 = -dx * sy + dz * cy;
+
+    // Inverse of step 2 (Pitch around +X):
+    const x1 = x2;
+    const y1 =  y2 * cp + z2 * sp;
+    const z1 = -y2 * sp + z2 * cp;
+
+    // Inverse of step 1 (Roll around +Z):
+    return {
+      x:  x1 * cr + y1 * sr,
+      y: -x1 * sr + y1 * cr,
+      z:  z1,
+    };
+  }
+
   bodyVecToWorld(vx, vz) {
     const cPsi = Math.cos(this.worldPose.psi);
     const sPsi = Math.sin(this.worldPose.psi);
@@ -471,12 +530,11 @@ export class SpidorSimulatorEngine {
     };
   }
 
-  applyStaticPose() {
+  _computeStaticLegKinematics() {
+    // Mirrors firmware GaitController::applyBodyPoseStatic() in gait_controller.cpp lines 219-244!
     const { dx, dy, dz, roll, pitch, yaw } = this.bodyPose;
     const cr = Math.cos(roll), sr = Math.sin(roll);
     const cp = Math.cos(pitch), sp = Math.sin(pitch);
-
-    this.worldPose.y = -KINEMATICS_CONSTANTS.HOME_Y;
 
     for (let leg = 0; leg < 4; leg++) {
       const mathCfg = this.mathLegs[leg];
@@ -488,35 +546,82 @@ export class SpidorSimulatorEngine {
       const pz = neutral.z - dz;
 
       const yRot = py * cr * cp - px * sr + pz * sp;
-      const rHoriz = clamp(Math.hypot(px, pz) - 0.0, KINEMATICS_CONSTANTS.R_MIN, KINEMATICS_CONSTANTS.R_MAX);
-      // Note: when mathCfg.hipX != 0, distance from hip (hipX, hipZ) to (bx - dx, bz - dz):
+      // Exact radial & angular offset relative to hip_i so non-zero hipOffset works seamlessly for 6-DOF body pose!
       const hx = px - mathCfg.hipX;
       const hz = pz - mathCfg.hipZ;
       const rFromHip = clamp(Math.hypot(hx, hz), KINEMATICS_CONSTANTS.R_MIN, KINEMATICS_CONSTANTS.R_MAX);
-      const phiFromHip = Math.atan2(hz, mathCfg.s * hx);
+      const phiFromHip = (mathCfg.hipX === 0 && mathCfg.hipZ === 0 && dx === 0 && dz === 0)
+        ? currPhi0
+        : Math.atan2(hz, mathCfg.s * hx);
 
       const yClamped = clamp(yRot, KINEMATICS_CONSTANTS.Y_MIN, KINEMATICS_CONSTANTS.Y_MAX);
       const planar = solvePlanarIK(rFromHip - KINEMATICS_CONSTANTS.L0, yClamped);
 
-      const cmdPhi = (mathCfg.hipX === 0 && mathCfg.hipZ === 0)
-        ? (currPhi0 - yaw)
-        : (phiFromHip - yaw);
-
       this.steerState[leg].inSwing = false;
       this.legTelemetry[leg].rCmd = rFromHip;
       this.legTelemetry[leg].yCmd = yClamped;
-      this._commitLegAngles(leg, { phi: cmdPhi, alpha: planar.alpha, beta: planar.beta }, planar.status);
+      this._commitLegAngles(
+        leg,
+        { phi: phiFromHip - yaw, alpha: planar.alpha, beta: planar.beta },
+        planar.status
+      );
     }
+  }
 
+  applyStaticPose() {
+    this._ensureStanceAnchorsInitialized();
+    this._computeStaticLegKinematics();
+    this._solveBodyFromStanceFeet(null);
     this._refreshWorldPositionsAndSlip();
   }
 
-  // Advance simulation by one discrete 20 ms firmware tick (50 Hz), exactly as on Arduino Uno!
+  // Solve TRUE 6-DOF World Pose strictly from planted stance feet & their floor anchors!
+  _solveBodyFromStanceFeet(dt) {
+    const prevPose = { ...this.worldPose };
+    const plantedPairs = [];
+
+    for (let leg = 0; leg < 4; leg++) {
+      const st = this.steerState[leg];
+      const tel = this.legTelemetry[leg];
+      if (!st.inSwing && st.anchorWorld && tel.jointsBody) {
+        plantedPairs.push({
+          legIndex: leg,
+          bodyPt: tel.jointsBody.foot,
+          worldAnchor: st.anchorWorld,
+        });
+      }
+    }
+
+    if (plantedPairs.length > 0) {
+      this.worldPose = solveFootDrivenBodyPose(plantedPairs, prevPose);
+    }
+
+    // Prevent floor penetration if a "swing" foot dips below y_world = 0 (e.g. tilted body) — optional visual audit
+    // Compute ACTUAL realized body velocity in body frame from true pose change over dt!
+    if (dt && dt > 1e-5) {
+      const dWx = this.worldPose.x - prevPose.x;
+      const dWz = this.worldPose.z - prevPose.z;
+      const dPsi = this.worldPose.psi - prevPose.psi;
+      const midPsi = prevPose.psi + 0.5 * dPsi;
+      const cM = Math.cos(midPsi);
+      const sM = Math.sin(midPsi);
+      // Project world displacement onto body axes e_x = (cos psi, sin psi), e_z = (-sin psi, cos psi):
+      this.realizedTwistBody = {
+        vx: (dWx * cM + dWz * sM) / dt,
+        vz: (-dWx * sM + dWz * cM) / dt,
+        omega: dPsi / dt,
+      };
+    } else {
+      this.realizedTwistBody = { vx: 0, vz: 0, omega: 0 };
+    }
+  }
+
   stepTick(dt = GAIT_LIMITS.SUBOPERATION_TICK_S) {
     this.simTimeS += dt;
     this.tickCount += 1;
 
     if (this.mode === MOTION_MODE.IDLE || this.mode === MOTION_MODE.POSE_ANGLES) {
+      this.realizedTwistBody = { vx: 0, vz: 0, omega: 0 };
       this._recordHistory();
       return;
     }
@@ -611,6 +716,7 @@ export class SpidorSimulatorEngine {
         const res = solveLegSteerAndSweep(mathCfg, wx, wz, currPhi0, stanceSec, {
           enableSteering: this.ablations.adaptiveSteering,
           enableSplay: this.ablations.splayPreference,
+          maxSteerPhi: this.chassisParams.maxSteerPhiRad,
         });
         targetPhi0[leg] = res.targetPhi0;
         signedDeltaPhi[leg] = res.signedDeltaPhi;
@@ -618,7 +724,6 @@ export class SpidorSimulatorEngine {
 
       this.steerState[leg].targetPhi0 = targetPhi0[leg];
 
-      // eq. (5.10): unified workspace scaling lambda
       if (this.ablations.workspaceScaling) {
         const amp = Math.abs(signedDeltaPhi[leg]);
         if (amp > 1e-4) {
@@ -639,9 +744,10 @@ export class SpidorSimulatorEngine {
     this.lambda = lambda;
     this.workspaceClamped = lambda < 0.99;
 
-    // eq. (5.11): Dynamic CoM lateral shift inside support triangle (for r < 0.40)
+    // eq. (5.11): CoM lateral shift added to leg radial commands!
+    // Notice: we DO NOT manually shift worldPose.x anymore! Because extending right legs (+shift)
+    // and retracting left legs (-shift) against anchored feet AUTOMATICALLY pushes the body left via solveFootDrivenBodyPose!
     const comShiftR = [0, 0, 0, 0];
-    let bodyShiftX = 0.0;
     if (this.ablations.comShiftEnabled && this.swingRatio < 0.40 && this.comShiftMm > 0.1) {
       for (let sLeg = 0; sLeg < 4; sLeg++) {
         const lp = (this.phase + this.legPhaseOffsets[sLeg]) % 1.0;
@@ -649,9 +755,6 @@ export class SpidorSimulatorEngine {
           const u = lp / this.swingRatio;
           const shift = this.comShiftMm * Math.sin(u * K_PI);
           const swingIsRight = this.legs[sLeg].isRight;
-          // Extending legs on swing side (+shift) and retracting on opposite side (-shift)
-          // pushes the physical chassis AWAY from the lifted leg (by -s_j * shift along X)!
-          bodyShiftX = swingIsRight ? -shift : +shift;
           for (let k = 0; k < 4; k++) {
             comShiftR[k] += this.legs[k].isRight === swingIsRight ? shift : -shift;
           }
@@ -660,8 +763,7 @@ export class SpidorSimulatorEngine {
       }
     }
 
-    // Advance World Odometry BEFORE computing world foot positions on this tick!
-    // Wait: in continuous physical motion, during dt the body moves by effTwist * dt while the stance legs sweep backward by -v_tau * dt / R_ст!
+    // Track controller's internal expected dead-reckoning odometry (for comparison only!)
     const effVx = this.currentTwist.vx * lambda;
     const effVz = this.currentTwist.vz * lambda;
     const effOmega = this.currentTwist.omega * lambda;
@@ -670,27 +772,16 @@ export class SpidorSimulatorEngine {
     const stepDx = effVx * dt;
     const stepDz = effVz * dt;
     const stepDpsi = effOmega * dt;
-
-    // Midpoint RK2 integration in world frame (matches Para-RAID state.py!)
-    const midPsi = this.worldPose.psi + 0.5 * stepDpsi;
-    const cMid = Math.cos(midPsi);
-    const sMid = Math.sin(midPsi);
-    this._baseWorldX = (this._baseWorldX ?? this.worldPose.x) + (stepDx * cMid - stepDz * sMid);
-    this._baseWorldZ = (this._baseWorldZ ?? this.worldPose.z) + (stepDx * sMid + stepDz * cMid);
-    this.worldPose.psi += stepDpsi;
-
-    // Apply physical CoM lateral shift to world body coordinates so planted feet stay stationary on the floor!
-    const cPsi = Math.cos(this.worldPose.psi);
-    const sPsi = Math.sin(this.worldPose.psi);
-    this.worldPose.x = this._baseWorldX + bodyShiftX * cPsi;
-    this.worldPose.z = this._baseWorldZ + bodyShiftX * sPsi;
-    this.worldPose.y = -KINEMATICS_CONSTANTS.HOME_Y;
+    const midOdomPsi = this.expectedOdomPose.psi + 0.5 * stepDpsi;
+    this.expectedOdomPose.x += stepDx * Math.cos(midOdomPsi) - stepDz * Math.sin(midOdomPsi);
+    this.expectedOdomPose.z += stepDx * Math.sin(midOdomPsi) + stepDz * Math.cos(midOdomPsi);
+    this.expectedOdomPose.psi += stepDpsi;
 
     if (this.tickCount % 3 === 0) {
-      const last = this.bodyTrail[this.bodyTrail.length - 1];
-      if (!last || Math.hypot(this.worldPose.x - last.x, this.worldPose.z - last.z) > 3.0) {
-        this.bodyTrail.push({ x: this.worldPose.x, z: this.worldPose.z });
-        if (this.bodyTrail.length > 600) this.bodyTrail.shift();
+      const lastExp = this.expectedTrail[this.expectedTrail.length - 1];
+      if (!lastExp || Math.hypot(this.expectedOdomPose.x - lastExp.x, this.expectedOdomPose.z - lastExp.z) > 3.0) {
+        this.expectedTrail.push({ x: this.expectedOdomPose.x, z: this.expectedOdomPose.z });
+        if (this.expectedTrail.length > 600) this.expectedTrail.shift();
       }
     }
 
@@ -699,11 +790,16 @@ export class SpidorSimulatorEngine {
     const cp = Math.cos(pitch), sp = Math.sin(pitch);
 
     let anyReorienting = false;
+    const newlyLandedLegs = [];
 
+    // 1. Update all 4 legs in Body Frame K
     for (let leg = 0; leg < 4; leg++) {
       const cfg = this.legs[leg];
       const mathCfg = this.mathLegs[leg];
       const st = this.steerState[leg];
+      const tel = this.legTelemetry[leg];
+      const prevFootBody = tel.jointsBody ? { ...tel.jointsBody.foot } : null;
+
       const legPhase = (this.phase + this.legPhaseOffsets[leg]) % 1.0;
       const effDelta = signedDeltaPhi[leg] * lambda;
 
@@ -713,7 +809,7 @@ export class SpidorSimulatorEngine {
       let uSub = 0.0;
 
       if (legPhase < this.swingRatio) {
-        // SWING PHASE
+        // SWING PHASE: foot lifts into air, releases floor anchor!
         if (!st.inSwing) {
           st.inSwing = true;
           st.prevPhi0 = st.currPhi0;
@@ -734,11 +830,11 @@ export class SpidorSimulatorEngine {
         yCmd += this.liftHeightMm * liftFactor;
         rCmd += KINEMATICS_CONSTANTS.SWING_RADIAL_CLEARANCE * liftFactor;
       } else {
-        // STANCE PHASE
-        const justLanded = st.inSwing;
+        // STANCE PHASE: foot pushes against floor!
         if (st.inSwing) {
           st.inSwing = false;
           st.currPhi0 = st.targetPhi0;
+          newlyLandedLegs.push(leg);
         }
         const u = (legPhase - this.swingRatio) / (1.0 - this.swingRatio);
         uSub = u;
@@ -751,16 +847,10 @@ export class SpidorSimulatorEngine {
           phiCmd = st.currPhi0 + (1.0 - 2.0 * u) * effDelta;
         }
         phiCmd = clamp(phiCmd, cfg.phiMinRad, cfg.phiMaxRad);
-
-        if (justLanded) {
-          // Will lock anchorWorld right after FK computation below
-          st._needsAnchorLock = true;
-        }
       }
 
       st.lastPhiCmd = phiCmd;
 
-      // eq. (5.7) & (5.9): Radial chord straightening 1 / cos(phi - phi0)
       if (this.ablations.chordCompensation) {
         const sweepOffset = phiCmd - st.currPhi0;
         const cosSweep = Math.cos(sweepOffset);
@@ -773,7 +863,6 @@ export class SpidorSimulatorEngine {
         anyReorienting = true;
       }
 
-      // 6-DOF body pose compensation eq. (736)
       const footNeutral = getNeutralFootBody(mathCfg, phiCmd);
       yCmd = yCmd * cr * cp - (footNeutral.x - dx) * sr + (footNeutral.z - dz) * sp;
 
@@ -782,7 +871,6 @@ export class SpidorSimulatorEngine {
 
       const planar = solvePlanarIK(rCmd - KINEMATICS_CONSTANTS.L0, yCmd);
 
-      const tel = this.legTelemetry[leg];
       tel.inSwing = st.inSwing;
       tel.legPhase = legPhase;
       tel.uSubPhase = uSub;
@@ -801,22 +889,64 @@ export class SpidorSimulatorEngine {
         { phi: phiCmd - yaw, alpha: planar.alpha, beta: planar.beta },
         planar.status
       );
+
+      // Compute TRUE physical relative foot velocity in body frame from actual FK displacement!
+      if (prevFootBody && dt > 1e-5) {
+        tel.actualPushVelBody = {
+          x: (tel.jointsBody.foot.x - prevFootBody.x) / dt,
+          z: (tel.jointsBody.foot.z - prevFootBody.z) / dt,
+        };
+      }
+      tel.prevFootBody = { ...tel.jointsBody.foot };
     }
 
-    // Update GOTO_DELTA remaining error in robot body frame
+    // 2. First solve body pose from the ALREADY-PLANTED stance feet (so continuing stance feet push the body on this tick),
+    //    then plant any newly-landed feet onto y=0 at their touchdown world coordinates, and refine if all previously-planted feet just lifted (e.g. TROT)!
+    const continuingPlantedCount = [0, 1, 2, 3].filter(
+      (i) => !this.steerState[i].inSwing && this.steerState[i].anchorWorld && !newlyLandedLegs.includes(i)
+    ).length;
+
+    if (continuingPlantedCount > 0) {
+      this._solveBodyFromStanceFeet(dt);
+      for (const leg of newlyLandedLegs) {
+        const fw = this.bodyToWorldPoint(this.legTelemetry[leg].jointsBody.foot);
+        this.steerState[leg].anchorWorld = { x: fw.x, y: 0.0, z: fw.z };
+      }
+      // Refine pose with all currently grounded feet (including newly landed)
+      if (newlyLandedLegs.length > 0) {
+        this._solveBodyFromStanceFeet(null);
+        // Recompute realizedTwistBody against start-of-tick pose? Wait: let's keep realizedTwistBody from the step!
+      }
+    } else {
+      // Exact TROT phase switch where diagonal pair A lifts on the exact same tick diagonal pair B lands:
+      // Lock newly landed feet at the current body pose, then step!
+      for (const leg of newlyLandedLegs) {
+        const fw = this.bodyToWorldPoint(this.legTelemetry[leg].jointsBody.foot);
+        this.steerState[leg].anchorWorld = { x: fw.x, y: 0.0, z: fw.z };
+      }
+      this._solveBodyFromStanceFeet(dt);
+    }
+
+    if (this.tickCount % 3 === 0) {
+      const last = this.bodyTrail[this.bodyTrail.length - 1];
+      if (!last || Math.hypot(this.worldPose.x - last.x, this.worldPose.z - last.z) > 2.0) {
+        this.bodyTrail.push({ x: this.worldPose.x, z: this.worldPose.z });
+        if (this.bodyTrail.length > 600) this.bodyTrail.shift();
+      }
+    }
+
+    // Note: firmware's internal GOTO_DELTA updates remDxMm using its internal stepDx/stepDz/stepDpsi!
     if (this.mode === MOTION_MODE.GOTO_DELTA) {
       const nx = this.gotoState.remDxMm - stepDx;
       const nz = this.gotoState.remDzMm - stepDz;
       const c = Math.cos(stepDpsi);
       const s = Math.sin(stepDpsi);
-      // Note: in RH basis where +dpsi turns left (+CCW), rotating vector into new body frame:
       this.gotoState.remDxMm = nx * c + nz * s;
       this.gotoState.remDzMm = -nx * s + nz * c;
       this.gotoState.remDpsiRad -= stepDpsi;
     }
 
-    // Compute LSQ residual check (in normal TWIST mode with coherent hip offsets, residual == 0!)
-    this._computeStanceCompatibilityReport();
+    this._computeActualStanceCompatibilityReport();
     this._refreshWorldPositionsAndSlip();
 
     // Check graceful STOPPING completion
@@ -831,39 +961,42 @@ export class SpidorSimulatorEngine {
       if (allZero) {
         this.currentTwist = { vx: 0, vz: 0, omega: 0 };
         this.effectiveTwist = { vx: 0, vz: 0, omega: 0 };
+        this.realizedTwistBody = { vx: 0, vz: 0, omega: 0 };
         this.mode = MOTION_MODE.IDLE;
         this.workspaceClamped = false;
         this.lambda = 1.0;
-        for (const s of this.steerState) {
+        for (let leg = 0; leg < 4; leg++) {
+          const s = this.steerState[leg];
           s.currPhi0 = 0.0;
           s.swingStartPhi = 0.0;
           s.lastPhiCmd = 0.0;
           s.inSwing = false;
-          s.anchorWorld = null;
+          const fw = this.bodyToWorldPoint(this.legTelemetry[leg].jointsBody.foot);
+          s.anchorWorld = { x: fw.x, y: 0.0, z: fw.z };
         }
-        this._baseWorldX = this.worldPose.x;
-        this._baseWorldZ = this.worldPose.z;
         this.applyStaticPose();
       }
     }
   }
 
-  // Execute Direct / Incompatible Leg Vectors mode (Theorem 1 & Prop. 2 demonstration!)
   _executeDirectLegsStep(dt) {
     const cycleSec = this.cycleMs * 0.001;
     const stanceSec = (1.0 - this.swingRatio) * cycleSec;
     this.phase = (this.phase + dt / cycleSec) % 1.0;
 
-    const stanceItems = [];
+    const newlyLandedLegs = [];
 
     for (let leg = 0; leg < 4; leg++) {
       const cfg = this.legs[leg];
       const st = this.steerState[leg];
-      const vec = this.directVectors[leg]; // transfer velocity w_i = -v_i^{(k)}
+      const tel = this.legTelemetry[leg];
+      const prevFootBody = tel.jointsBody ? { ...tel.jointsBody.foot } : null;
+      const vec = this.directVectors[leg];
 
       const res = solveLegSteerAndSweep(cfg, vec.x, vec.z, st.currPhi0, stanceSec, {
         enableSteering: this.ablations.adaptiveSteering,
         enableSplay: this.ablations.splayPreference,
+        maxSteerPhi: this.chassisParams.maxSteerPhiRad,
       });
       const dPhi = clamp(res.signedDeltaPhi, -GAIT_LIMITS.MAX_DELTA_PHI_RAD, GAIT_LIMITS.MAX_DELTA_PHI_RAD);
       st.targetPhi0 = res.targetPhi0;
@@ -891,15 +1024,14 @@ export class SpidorSimulatorEngine {
         yCmd += this.liftHeightMm * liftFactor;
         rCmd += KINEMATICS_CONSTANTS.SWING_RADIAL_CLEARANCE * liftFactor;
       } else {
-        const justLanded = st.inSwing;
         if (st.inSwing) {
           st.inSwing = false;
           st.currPhi0 = st.targetPhi0;
+          newlyLandedLegs.push(leg);
         }
         const u = (legPhase - this.swingRatio) / (1.0 - this.swingRatio);
         uSub = u;
         phiCmd = clamp(st.currPhi0 + (1.0 - 2.0 * u) * dPhi, cfg.phiMinRad, cfg.phiMaxRad);
-        if (justLanded) st._needsAnchorLock = true;
       }
 
       st.lastPhiCmd = phiCmd;
@@ -908,9 +1040,11 @@ export class SpidorSimulatorEngine {
         if (cosSweep > 0.7) rCmd /= cosSweep;
       }
 
-      const planar = solvePlanarIK(rCmd - KINEMATICS_CONSTANTS.L0, clamp(yCmd, KINEMATICS_CONSTANTS.Y_MIN, KINEMATICS_CONSTANTS.Y_MAX));
+      const planar = solvePlanarIK(
+        rCmd - KINEMATICS_CONSTANTS.L0,
+        clamp(yCmd, KINEMATICS_CONSTANTS.Y_MIN, KINEMATICS_CONSTANTS.Y_MAX)
+      );
 
-      const tel = this.legTelemetry[leg];
       tel.inSwing = st.inSwing;
       tel.legPhase = legPhase;
       tel.uSubPhase = uSub;
@@ -925,39 +1059,56 @@ export class SpidorSimulatorEngine {
 
       this._commitLegAngles(leg, { phi: phiCmd, alpha: planar.alpha, beta: planar.beta }, planar.status);
 
-      if (!st.inSwing) {
-        const footB = tel.jointsBody.foot;
-        stanceItems.push({
-          legIndex: leg,
-          x: footB.x,
-          z: footB.z,
-          vx: -vec.x, // desired relative foot velocity v_i^{(k)}
-          vz: -vec.z,
-        });
+      if (prevFootBody && dt > 1e-5) {
+        tel.actualPushVelBody = {
+          x: (tel.jointsBody.foot.x - prevFootBody.x) / dt,
+          z: (tel.jointsBody.foot.z - prevFootBody.z) / dt,
+        };
       }
+      tel.prevFootBody = { ...tel.jointsBody.foot };
     }
 
-    // Proposition 2 eq. (4.6): Least-squares body twist u* from incompatible stance foot velocities!
-    const lsq = solveLeastSquaresBodyTwist(stanceItems);
-    this.lsqResult = lsq;
-    this.currentTwist = { vx: lsq.vx, vz: lsq.vz, omega: lsq.omega };
-    this.effectiveTwist = { vx: lsq.vx, vz: lsq.vz, omega: lsq.omega };
+    // Solve true body motion purely from planted feet!
+    const startPose = { ...this.worldPose };
+    const continuingPlantedCount = [0, 1, 2, 3].filter(
+      (i) => !this.steerState[i].inSwing && this.steerState[i].anchorWorld && !newlyLandedLegs.includes(i)
+    ).length;
 
-    const stepDx = lsq.vx * dt;
-    const stepDz = lsq.vz * dt;
-    const stepDpsi = lsq.omega * dt;
-    const midPsi = this.worldPose.psi + 0.5 * stepDpsi;
-    this.worldPose.x += stepDx * Math.cos(midPsi) - stepDz * Math.sin(midPsi);
-    this.worldPose.z += stepDx * Math.sin(midPsi) + stepDz * Math.cos(midPsi);
-    this.worldPose.psi += stepDpsi;
-    this._baseWorldX = this.worldPose.x;
-    this._baseWorldZ = this.worldPose.z;
+    if (continuingPlantedCount > 0) {
+      this._solveBodyFromStanceFeet(dt);
+      for (const leg of newlyLandedLegs) {
+        const fw = this.bodyToWorldPoint(this.legTelemetry[leg].jointsBody.foot);
+        this.steerState[leg].anchorWorld = { x: fw.x, y: 0.0, z: fw.z };
+      }
+      if (newlyLandedLegs.length > 0) {
+        this._solveBodyFromStanceFeet(null);
+      }
+    } else {
+      for (const leg of newlyLandedLegs) {
+        const fw = this.bodyToWorldPoint(this.legTelemetry[leg].jointsBody.foot);
+        this.steerState[leg].anchorWorld = { x: fw.x, y: 0.0, z: fw.z };
+      }
+      this._solveBodyFromStanceFeet(dt);
+    }
+
+    // Recompute realized velocity over the full tick
+    const dWx = this.worldPose.x - startPose.x;
+    const dWz = this.worldPose.z - startPose.z;
+    const dPsi = this.worldPose.psi - startPose.psi;
+    const midPsi = startPose.psi + 0.5 * dPsi;
+    this.realizedTwistBody = {
+      vx: (dWx * Math.cos(midPsi) + dWz * Math.sin(midPsi)) / dt,
+      vz: (-dWx * Math.sin(midPsi) + dWz * Math.cos(midPsi)) / dt,
+      omega: dPsi / dt,
+    };
+    this.effectiveTwist = { ...this.realizedTwistBody };
 
     if (this.tickCount % 3 === 0) {
       this.bodyTrail.push({ x: this.worldPose.x, z: this.worldPose.z });
       if (this.bodyTrail.length > 600) this.bodyTrail.shift();
     }
 
+    this._computeActualStanceCompatibilityReport();
     this._refreshWorldPositionsAndSlip();
   }
 
@@ -983,7 +1134,6 @@ export class SpidorSimulatorEngine {
 
     tel.actualAngles = actualAngles;
 
-    // HONESTY GUARANTEE: Always run exact Forward Kinematics eq. (3.2) on actualAngles!
     const fkLeg = forwardKinematicsLeg(actualAngles.phi, actualAngles.alpha, actualAngles.beta);
     tel.fkLeg = fkLeg;
 
@@ -999,18 +1149,9 @@ export class SpidorSimulatorEngine {
     tel.jacobianCond = jac.condScore;
   }
 
-  _autoGroundHeightFromStance() {
-    let minFootY = Infinity;
-    for (let leg = 0; leg < 4; leg++) {
-      const fy = this.legTelemetry[leg].jointsBody.foot.y;
-      if (fy < minFootY) minFootY = fy;
-    }
-    if (Number.isFinite(minFootY)) {
-      this.worldPose.y = -minFootY;
-    }
-  }
-
-  _computeStanceCompatibilityReport() {
+  // Evaluate LSQ compatibility on ACTUAL physical foot velocities in body frame (actualPushVelBody)!
+  // This reveals real incompatibility even in TWIST mode when phi_0 is clamped to 22.9 deg during pure crab strafe!
+  _computeActualStanceCompatibilityReport() {
     const stanceItems = [];
     for (let leg = 0; leg < 4; leg++) {
       const tel = this.legTelemetry[leg];
@@ -1019,20 +1160,12 @@ export class SpidorSimulatorEngine {
           legIndex: leg,
           x: tel.jointsBody.foot.x,
           z: tel.jointsBody.foot.z,
-          vx: tel.relVelBody.x,
-          vz: tel.relVelBody.z,
+          vx: tel.actualPushVelBody.x,
+          vz: tel.actualPushVelBody.z,
         });
       }
     }
     this.lsqResult = solveLeastSquaresBodyTwist(stanceItems);
-  }
-
-  _refreshAllKinematicsOnly() {
-    for (let leg = 0; leg < 4; leg++) {
-      const tel = this.legTelemetry[leg];
-      this._commitLegAngles(leg, tel.commandedAngles, tel.ikStatus);
-    }
-    this._refreshWorldPositionsAndSlip();
   }
 
   _refreshWorldPositionsAndSlip() {
@@ -1050,12 +1183,7 @@ export class SpidorSimulatorEngine {
 
       const fw = tel.jointsWorld.foot;
 
-      // Ground-truth stance anchor & physical slip vector!
-      if (!tel.inSwing && this.mode !== MOTION_MODE.IDLE && this.mode !== MOTION_MODE.POSE_ANGLES) {
-        if (!st.anchorWorld || st._needsAnchorLock) {
-          st.anchorWorld = { x: fw.x, y: 0, z: fw.z };
-          st._needsAnchorLock = false;
-        }
+      if (!tel.inSwing && st.anchorWorld) {
         const sx = fw.x - st.anchorWorld.x;
         const sz = fw.z - st.anchorWorld.z;
         tel.anchorWorld = st.anchorWorld;
@@ -1067,7 +1195,6 @@ export class SpidorSimulatorEngine {
         tel.slipNormMm = 0;
       }
 
-      // Foot trajectory trail in world space
       if (this.tickCount % 2 === 0 && this.mode !== MOTION_MODE.IDLE) {
         const last = st.footTrail[st.footTrail.length - 1];
         if (!last || Math.hypot(fw.x - last.x, fw.y - last.y, fw.z - last.z) > 1.5) {
@@ -1078,13 +1205,83 @@ export class SpidorSimulatorEngine {
     }
   }
 
-  // Instantaneous Center of Velocity (МЦС C) eq. (4.4): r_KC = (-V_Kz / omega, V_Kx / omega)
+  // Exact floor intersection contour of leg i's TRUE 3D joint-limit workspace with y_world = 0!
+  // Accounts for current body height, roll, and pitch!
+  computeLegTrueFloorSliceWorld(legIndex, phiSamples = 28) {
+    const cfg = this.legs[legIndex];
+    const env = this.workspaceEnvelopes[legIndex];
+    if (!env) return null;
+    const lim = env.limits;
+
+    const phiLo = this.ablations.hardwareServoClamp ? lim.phiMin : KINEMATICS_CONSTANTS.PHI_MIN;
+    const phiHi = this.ablations.hardwareServoClamp ? lim.phiMax : KINEMATICS_CONSTANTS.PHI_MAX;
+
+    // In Body Frame, floor y_world = 0 satisfies:
+    // worldPose.y + r_world.y(x_k, y_k, z_k) = 0!
+    // Let's find y_н(phi, R) on the floor plane! Since y_world is linear in y_н:
+    //   y_world(R, y_н) = y_w0(R) + k_y * y_н = 0  =>  y_н_floor(R) = -y_w0(R) / k_y!
+    // One fixed-point iteration on R gives exact tilted-plane intersection to < 0.05 mm!
+    const eyWorld = rotateBodyToWorldVec({ x: 0, y: 1, z: 0 }, this.worldPose.roll, this.worldPose.pitch, this.worldPose.psi);
+    const ky = eyWorld.y;
+    if (Math.abs(ky) < 0.2) return null;
+
+    const outerArc = [];
+    const innerArc = [];
+
+    for (let k = 0; k <= phiSamples; k++) {
+      const phi = phiLo + (k / phiSamples) * (phiHi - phiLo);
+      const cp = Math.cos(phi);
+      const sp = Math.sin(phi);
+
+      // Estimate floor height y_н at nominal R = 70 mm, then refine at rMin & rMax
+      const evalFloorYAtR = (R) => {
+        const ptB0 = {
+          x: cfg.hipX + cfg.s * R * cp,
+          y: 0,
+          z: cfg.hipZ + R * sp,
+        };
+        const w0 = this.bodyToWorldPoint(ptB0);
+        return -w0.y / ky;
+      };
+
+      const yFloorMid = evalFloorYAtR(KINEMATICS_CONSTANTS.HOME_R);
+      const b0 = computeTrueRadialBoundsAtY(yFloorMid, lim);
+      if (!b0) continue;
+
+      const bMinRef = computeTrueRadialBoundsAtY(evalFloorYAtR(b0.rMin), lim) || b0;
+      const bMaxRef = computeTrueRadialBoundsAtY(evalFloorYAtR(b0.rMax), lim) || b0;
+
+      const rInner = bMinRef.rMin;
+      const rOuter = bMaxRef.rMax;
+      if (rOuter <= rInner + 0.5) continue;
+
+      const wOuter = this.bodyToWorldPoint({
+        x: cfg.hipX + cfg.s * rOuter * cp,
+        y: evalFloorYAtR(rOuter),
+        z: cfg.hipZ + rOuter * sp,
+      });
+      const wInner = this.bodyToWorldPoint({
+        x: cfg.hipX + cfg.s * rInner * cp,
+        y: evalFloorYAtR(rInner),
+        z: cfg.hipZ + rInner * sp,
+      });
+
+      outerArc.push({ x: wOuter.x, y: 0.35, z: wOuter.z });
+      innerArc.push({ x: wInner.x, y: 0.35, z: wInner.z });
+    }
+
+    if (outerArc.length < 2) return null;
+    const contour = [...outerArc, ...innerArc.reverse(), outerArc[0]];
+    return { contour, phiLo, phiHi };
+  }
+
+  // Instantaneous Center of Velocity (МЦС C) computed from ACTUAL realized body twist!
   getInstantaneousCenterWorld() {
-    const { vx, vz, omega } = this.effectiveTwist;
-    if (Math.abs(omega) < 0.02) return null;
+    const { vx, vz, omega } = this.realizedTwistBody;
+    if (Math.abs(omega) < 0.03) return null;
     const rCx = -vz / omega;
     const rCz = vx / omega;
-    if (Math.hypot(rCx, rCz) > 1500) return null; // Too far toward infinity to draw reasonably
+    if (Math.hypot(rCx, rCz) > 1500) return null;
 
     const cPsi = Math.cos(this.worldPose.psi);
     const sPsi = Math.sin(this.worldPose.psi);
@@ -1096,9 +1293,7 @@ export class SpidorSimulatorEngine {
     };
   }
 
-  // Support polygon (stance feet in CCW order) & CoM ground projection stability check
   getSupportPolygonAndCoM() {
-    // Order around perimeter: RF (0) -> RB (2) -> LB (3) -> LF (1)
     const perimeterOrder = [0, 2, 3, 1];
     const polygon = [];
     for (const idx of perimeterOrder) {
@@ -1116,12 +1311,10 @@ export class SpidorSimulatorEngine {
     const comCenterWorld = this.bodyToWorldPoint({ x: 0, y: 0, z: 0 });
     const comProj = { x: comCenterWorld.x, z: comCenterWorld.z };
 
-    // Point-in-convex-polygon margin (positive = inside, negative = outside)
     let inside = false;
     let minEdgeDistMm = 0;
 
     if (polygon.length >= 3) {
-      // Perimeter order RF(+,+) -> RB(+,-) -> LB(-,-) -> LF(-,+) in (x,z) is clockwise in (x,z) when +z is up and +x is right
       let minSigned = Infinity;
       for (let i = 0; i < polygon.length; i++) {
         const a = polygon[i];
@@ -1130,10 +1323,6 @@ export class SpidorSimulatorEngine {
         const ez = b.z - a.z;
         const len = Math.hypot(ex, ez);
         if (len > 1e-3) {
-          // For CW loop in (x right, z up), inward normal is (+ez, -ex)? Wait:
-          // RF(50,50) -> RB(50,-50): (ex, ez) = (0, -100). Center (0,0) has (px-ax, pz-az) = (-50, -50).
-          // Cross: ex*(pz-az) - ez*(px-ax) = 0 - (-100)*(-50) = -5000 < 0!
-          // So inward signed distance is -(ex*(pz - az) - ez*(px - ax)) / len:
           const signedDist = -(ex * (comProj.z - a.z) - ez * (comProj.x - a.x)) / len;
           if (signedDist < minSigned) minSigned = signedDist;
         }
@@ -1141,12 +1330,11 @@ export class SpidorSimulatorEngine {
       minEdgeDistMm = minSigned;
       inside = minSigned >= -0.5;
     } else if (polygon.length === 2) {
-      // Diagonal trot line: distance from CoM projection to support line
       const [a, b] = polygon;
       const len = Math.hypot(b.x - a.x, b.z - a.z);
       const dist = len > 1e-3 ? Math.abs((b.x - a.x) * (comProj.z - a.z) - (b.z - a.z) * (comProj.x - a.x)) / len : 0;
       minEdgeDistMm = -dist;
-      inside = dist < 8.0; // dynamic balance near diagonal line
+      inside = dist < 8.0;
     }
 
     return { polygon, comProj, inside, minEdgeDistMm, count: polygon.length };
@@ -1166,9 +1354,9 @@ export class SpidorSimulatorEngine {
       h.phiDeg[i].push(tel.actualAngles.phi * RAD2DEG);
       h.alphaDeg[i].push(tel.actualAngles.alpha * RAD2DEG);
       h.betaDeg[i].push(tel.actualAngles.beta * RAD2DEG);
-      h.detJ[i].push(Math.abs(tel.jacobianDet) / 1000.0); // in 10^3 mm^2
+      h.detJ[i].push(Math.abs(tel.jacobianDet) / 1000.0);
       h.slipMm[i].push(tel.slipNormMm);
-      h.liftMm[i].push(tel.fkLeg ? tel.fkLeg.foot.y - KINEMATICS_CONSTANTS.HOME_Y : 0);
+      h.liftMm[i].push(tel.jointsWorld ? tel.jointsWorld.foot.y : 0);
 
       if (h.phiDeg[i].length > h.maxPoints) {
         h.phiDeg[i].shift();

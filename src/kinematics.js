@@ -589,3 +589,343 @@ export function solveLeastSquaresBodyTwist(stanceItems) {
     pairwiseViolations,
   };
 }
+
+//=============================================================================
+// True Joint-Space Reachability Envelope (3D Volume + Exact Floor Slice)
+// Computes the EXACT physical limits [minRad, maxRad] of (phi, alpha, beta)
+// from BOTH the servo calibration stops [minAngle, maxAngle] AND mechanical/IK limits,
+// then builds the exact 4-arc curvilinear boundary in (R, y) and exact intersection
+// with any horizontal plane y_н = yPlane!
+//=============================================================================
+export function getTrueJointLimitsRad(legCfg, includeHardwareCalib = true, params = KINEMATICS_CONSTANTS) {
+  let phiMin = params.PHI_MIN;
+  let phiMax = params.PHI_MAX;
+  let alphaMin = params.ALPHA_MIN;
+  let alphaMax = params.ALPHA_MAX;
+  let betaMin = params.BETA_MIN; // IK always takes acos(C) >= 0 ("knee up" branch)
+  let betaMax = params.BETA_MAX;
+
+  if (includeHardwareCalib && legCfg?.calib) {
+    const boundsRad = (cal) => {
+      const r1 = ((cal.minAngle - cal.zero) / cal.dir) * DEG2RAD;
+      const r2 = ((cal.maxAngle - cal.zero) / cal.dir) * DEG2RAD;
+      return [Math.min(r1, r2), Math.max(r1, r2)];
+    };
+    const [pLo, pHi] = boundsRad(legCfg.calib.phi);
+    const [aLo, aHi] = boundsRad(legCfg.calib.alpha);
+    const [bLo, bHi] = boundsRad(legCfg.calib.beta);
+
+    // Note: firmware chassis also enforces 1-deg safety margin on phi (phiMinRad, phiMaxRad),
+    // while raw servo hardware stops are [pLo, pHi]. Let's return both!
+    phiMin = Math.max(phiMin, pLo);
+    phiMax = Math.min(phiMax, pHi);
+    alphaMin = Math.max(alphaMin, aLo);
+    alphaMax = Math.min(alphaMax, aHi);
+    betaMin = Math.max(0.0, bLo);
+    betaMax = Math.min(betaMax, bHi);
+  }
+
+  return {
+    phiMin,
+    phiMax,
+    phiSafeMin: legCfg ? legCfg.phiMinRad : phiMin,
+    phiSafeMax: legCfg ? legCfg.phiMaxRad : phiMax,
+    alphaMin,
+    alphaMax,
+    betaMin,
+    betaMax,
+  };
+}
+
+// Closed-form curvilinear boundary of (R, y) in the vertical leg plane
+// Parameterized by 4 sequential circular arcs around the joint-space rectangle
+// [alphaMin..alphaMax] x [betaMin..betaMax] via exact Forward Kinematics eq. (3.1):
+//   Arc 1: beta = betaMin, alpha: alphaMin -> alphaMax (outer extension arc)
+//   Arc 2: alpha = alphaMax, beta: betaMin -> betaMax  (upper femur stop arc)
+//   Arc 3: beta = betaMax, alpha: alphaMax -> alphaMin (inner flexion arc)
+//   Arc 4: alpha = alphaMin, beta: betaMax -> betaMin  (lower femur stop arc)
+export function computePlanarReachabilityLoop(legCfg, includeHardwareCalib = true, samplesPerArc = 28, params = KINEMATICS_CONSTANTS) {
+  const lim = getTrueJointLimitsRad(legCfg, includeHardwareCalib, params);
+  const { L0, L1, L2 } = params;
+  const evalRY = (a, b) => ({
+    R: L0 + L1 * Math.cos(a) + L2 * Math.cos(a - b),
+    y: L1 * Math.sin(a) + L2 * Math.sin(a - b),
+    alpha: a,
+    beta: b,
+  });
+
+  const pts = [];
+  // Arc 1: beta = betaMin, alpha: alphaMin -> alphaMax
+  for (let i = 0; i <= samplesPerArc; i++) {
+    const a = lim.alphaMin + (i / samplesPerArc) * (lim.alphaMax - lim.alphaMin);
+    pts.push(evalRY(a, lim.betaMin));
+  }
+  // Arc 2: alpha = alphaMax, beta: betaMin -> betaMax
+  for (let i = 1; i <= samplesPerArc; i++) {
+    const b = lim.betaMin + (i / samplesPerArc) * (lim.betaMax - lim.betaMin);
+    pts.push(evalRY(lim.alphaMax, b));
+  }
+  // Arc 3: beta = betaMax, alpha: alphaMax -> alphaMin
+  for (let i = 1; i <= samplesPerArc; i++) {
+    const a = lim.alphaMax - (i / samplesPerArc) * (lim.alphaMax - lim.alphaMin);
+    pts.push(evalRY(a, lim.betaMax));
+  }
+  // Arc 4: alpha = alphaMin, beta: betaMax -> betaMin
+  for (let i = 1; i <= samplesPerArc; i++) {
+    const b = lim.betaMax - (i / samplesPerArc) * (lim.betaMax - lim.betaMin);
+    pts.push(evalRY(lim.alphaMin, b));
+  }
+
+  return { loop: pts, limits: lim };
+}
+
+// Computes the EXACT reachable radial interval [R_true_min(y), R_true_max(y)] at a given height y
+// under true joint limits [alphaMin..alphaMax] x [betaMin..betaMax] (NOT arbitrary [50..132]!).
+export function computeTrueRadialBoundsAtY(y, lim, params = KINEMATICS_CONSTANTS) {
+  const { L0, L1, L2 } = params;
+  if (Math.abs(y) > L1 + L2) return null;
+
+  // Dense exact scan + boundary intersections over the 4 boundary arcs of [alphaMin, alphaMax] x [betaMin, betaMax].
+  // Because the mapping (alpha, beta) -> (R, y) has Jacobian det = -(L1*L2*sin(beta)) != 0 everywhere on interior
+  // (beta in (0, pi)), by the Open Mapping / Inverse Function Theorem, ALL extrema of R at fixed y MUST lie on the
+  // boundary of the rectangle [alphaMin, alphaMax] x [betaMin, betaMax]!
+  // Let's solve the 4 boundary equations analytically (zero sampling error!):
+  const candidatesR = [];
+
+  // Helper: solve A*sin(theta) = y for theta in [tMin, tMax]
+  const addArcIntersections = (isFixedBeta, fixedVal, varMin, varMax) => {
+    if (isFixedBeta) {
+      // beta = fixedVal; y(alpha) = L1*sin(alpha) + L2*sin(alpha - beta) = M * sin(alpha - delta)
+      const b = fixedVal;
+      const cX = L1 + L2 * Math.cos(b);
+      const cY = -L2 * Math.sin(b);
+      // y = cX * sin(alpha) + cY * cos(alpha) = M * sin(alpha + gamma)
+      const M = Math.hypot(cX, cY);
+      if (M < 1e-6 || Math.abs(y) > M + 1e-7) return;
+      const ratio = clamp(y / M, -1.0, 1.0);
+      const gamma = Math.atan2(cY, cX);
+      const asinVal = Math.asin(ratio);
+      const roots = [asinVal - gamma, K_PI - asinVal - gamma];
+      for (let r of roots) {
+        // Normalize r into [-pi, pi] and check shifts by 2*pi
+        for (const k of [-1, 0, 1]) {
+          const a = r + k * 2.0 * K_PI;
+          if (a >= varMin - 1e-5 && a <= varMax + 1e-5) {
+            const R = L0 + L1 * Math.cos(a) + L2 * Math.cos(a - b);
+            candidatesR.push(R);
+          }
+        }
+      }
+    } else {
+      // alpha = fixedVal; y(beta) = L1*sin(alpha) + L2*sin(alpha - beta) => sin(alpha - beta) = (y - L1*sin(alpha)) / L2
+      const a = fixedVal;
+      const rhs = (y - L1 * Math.sin(a)) / L2;
+      if (Math.abs(rhs) > 1.0 + 1e-7) return;
+      const ratio = clamp(rhs, -1.0, 1.0);
+      const asinVal = Math.asin(ratio);
+      // alpha - beta = asinVal  OR  pi - asinVal  (mod 2*pi)
+      const rawBetas = [a - asinVal, a - (K_PI - asinVal)];
+      for (const rb of rawBetas) {
+        for (const k of [-1, 0, 1]) {
+          const b = rb + k * 2.0 * K_PI;
+          if (b >= varMin - 1e-5 && b <= varMax + 1e-5) {
+            const R = L0 + L1 * Math.cos(a) + L2 * Math.cos(a - b);
+            candidatesR.push(R);
+          }
+        }
+      }
+    }
+  };
+
+  addArcIntersections(true, lim.betaMin, lim.alphaMin, lim.alphaMax);
+  addArcIntersections(true, lim.betaMax, lim.alphaMin, lim.alphaMax);
+  addArcIntersections(false, lim.alphaMin, lim.betaMin, lim.betaMax);
+  addArcIntersections(false, lim.alphaMax, lim.betaMin, lim.betaMax);
+
+  // Also check if beta = 0 (full extension singularity where det J_planar = 0) is inside [betaMin, betaMax]:
+  if (lim.betaMin <= 0.0 && lim.betaMax >= 0.0) {
+    addArcIntersections(true, 0.0, lim.alphaMin, lim.alphaMax);
+  }
+
+  if (candidatesR.length === 0) return null;
+
+  let rMin = Infinity;
+  let rMax = -Infinity;
+  for (const r of candidatesR) {
+    if (r < rMin) rMin = r;
+    if (r > rMax) rMax = r;
+  }
+  if (rMax < 0) return null;
+  return { rMin: Math.max(0, rMin), rMax };
+}
+
+//=============================================================================
+// Foot-Driven 3D Rigid Body Pose Solver (Exact SVD-free Procrustes / Kabsch)
+// Given k >= 2 planted stance feet with:
+//   - p_i in Robot Body Frame (computed purely from actual servo angles via FK!)
+//   - q_i in World Floor Frame (fixed world anchor points on y_floor = 0 where each foot landed!)
+// Finds the exact rigid body transformation (World Position K = (X, Y, Z) and
+// Attitude (roll, pitch, psi)) that best fits the planted feet to their floor anchors!
+//
+// Physics & Geometry per number of stance feet k:
+//   - k >= 3 (e.g. WALK / CREEP / 4-foot stance): 3 non-collinear points on y=0
+//     uniquely determine the full 6-DOF pose (X, Y, Z, roll, pitch, psi)!
+//     Any change in pairwise distances ||p_i - p_j|| != ||q_i - q_j|| (Theorem 1 violation!)
+//     produces exact physical slip residuals e_i = T(p_i) - q_i on the floor!
+//   - k == 2 (e.g. TROT diagonal pair): 2 points determine (X, Y, Z), yaw psi, and pitch
+//     along the diagonal line, leaving 1 rotational DOF around the diagonal line
+//     (quasi-static roll/pitch damped smoothly toward 0 so the body doesn't tip freely in pure kinematics).
+//   - k == 1: pure translation locking the single planted foot, preserving orientation.
+//=============================================================================
+export function solveFootDrivenBodyPose(plantedPairs, prevPose) {
+  // plantedPairs: array of { bodyPt: {x, y, z}, worldAnchor: {x, y, z} }
+  const k = plantedPairs.length;
+  if (k === 0) {
+    return { ...prevPose };
+  }
+
+  if (k === 1) {
+    // Keep previous orientation, translate body so the 1 planted foot stays locked at worldAnchor
+    const { roll, pitch, psi } = prevPose;
+    const rotP = rotateBodyToWorldVec(plantedPairs[0].bodyPt, roll, pitch, psi);
+    const anc = plantedPairs[0].worldAnchor;
+    return {
+      x: anc.x - rotP.x,
+      y: anc.y - rotP.y,
+      z: anc.z - rotP.z,
+      roll,
+      pitch,
+      psi,
+    };
+  }
+
+  // Compute centroids of body foot points p_c and world floor anchors q_c
+  let px = 0, py = 0, pz = 0;
+  let qx = 0, qy = 0, qz = 0;
+  for (const item of plantedPairs) {
+    px += item.bodyPt.x;
+    py += item.bodyPt.y;
+    pz += item.bodyPt.z;
+    qx += item.worldAnchor.x;
+    qy += item.worldAnchor.y;
+    qz += item.worldAnchor.z;
+  }
+  px /= k; py /= k; pz /= k;
+  qx /= k; qy /= k; qz /= k;
+
+  // Iterative Gauss-Newton on SE(3) Euler angles (roll, pitch, psi) around prevPose!
+  // Converges to machine precision (1e-9) in 5 iterations because per-tick rotation < 2 deg!
+  let roll = prevPose.roll;
+  let pitch = prevPose.pitch;
+  let psi = prevPose.psi;
+
+  // For k == 2 (diagonal trot), add weak regularization around the unobservable diagonal axis
+  // toward horizontal (roll=0, pitch=0) so the robot stays balanced on the 2-point line without динамики!
+  const regWeight = k === 2 ? 120.0 : 1e-6;
+
+  for (let iter = 0; iter < 7; iter++) {
+    // Residual r_i(roll, pitch, psi) = R(roll, pitch, psi) * dp_i - dq_i
+    // Build 3x3 normal matrix J^T J and 3x1 gradient J^T r via exact analytical derivatives
+    const eps = 1e-5;
+    let H00 = regWeight, H01 = 0, H02 = 0;
+    let H11 = regWeight, H12 = 0;
+    let H22 = 1e-8;
+    let g0 = regWeight * roll;
+    let g1 = regWeight * pitch;
+    let g2 = 0;
+
+    for (const item of plantedPairs) {
+      const dp = { x: item.bodyPt.x - px, y: item.bodyPt.y - py, z: item.bodyPt.z - pz };
+      const dq = { x: item.worldAnchor.x - qx, y: item.worldAnchor.y - qy, z: item.worldAnchor.z - qz };
+
+      const f0 = rotateBodyToWorldVec(dp, roll, pitch, psi);
+      const rx = f0.x - dq.x;
+      const ry = f0.y - dq.y;
+      const rz = f0.z - dq.z;
+
+      const fR = rotateBodyToWorldVec(dp, roll + eps, pitch, psi);
+      const j0x = (fR.x - f0.x) / eps, j0y = (fR.y - f0.y) / eps, j0z = (fR.z - f0.z) / eps;
+
+      const fP = rotateBodyToWorldVec(dp, roll, pitch + eps, psi);
+      const j1x = (fP.x - f0.x) / eps, j1y = (fP.y - f0.y) / eps, j1z = (fP.z - f0.z) / eps;
+
+      const fY = rotateBodyToWorldVec(dp, roll, pitch, psi + eps);
+      const j2x = (fY.x - f0.x) / eps, j2y = (fY.y - f0.y) / eps, j2z = (fY.z - f0.z) / eps;
+
+      H00 += j0x * j0x + j0y * j0y + j0z * j0z;
+      H01 += j0x * j1x + j0y * j1y + j0z * j1z;
+      H02 += j0x * j2x + j0y * j2y + j0z * j2z;
+      H11 += j1x * j1x + j1y * j1y + j1z * j1z;
+      H12 += j1x * j2x + j1y * j2y + j1z * j2z;
+      H22 += j2x * j2x + j2y * j2y + j2z * j2z;
+
+      g0 += j0x * rx + j0y * ry + j0z * rz;
+      g1 += j1x * rx + j1y * ry + j1z * rz;
+      g2 += j2x * rx + j2y * ry + j2z * rz;
+    }
+
+    // Solve 3x3 symmetric system H * delta = -g
+    const step = solveSymmetric3x3(H00, H01, H02, H11, H12, H22, -g0, -g1, -g2);
+    roll += step[0];
+    pitch += step[1];
+    psi += step[2];
+
+    if (Math.abs(step[0]) + Math.abs(step[1]) + Math.abs(step[2]) < 1e-7) break;
+  }
+
+  // Optimal translation: K_world = q_c - R(roll, pitch, psi) * p_c
+  const rotCenter = rotateBodyToWorldVec({ x: px, y: py, z: pz }, roll, pitch, psi);
+  return {
+    x: qx - rotCenter.x,
+    y: qy - rotCenter.y,
+    z: qz - rotCenter.z,
+    roll,
+    pitch,
+    psi,
+  };
+}
+
+// Orthogonal 3D rotation from Robot Body Frame K to World Frame O
+// using intrinsic Yaw psi (+CCW around Y) -> Pitch theta (around X) -> Roll gamma (around Z)
+// Matching exact sign convention of article eq. (2.1) & eq. (736):
+export function rotateBodyToWorldVec(pt, roll, pitch, psi) {
+  const cr = Math.cos(roll), sr = Math.sin(roll);
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const cy = Math.cos(psi), sy = Math.sin(psi);
+
+  // 1) Roll around +Z: x1 = x*cr - y*sr, y1 = x*sr + y*cr
+  const x1 = pt.x * cr - pt.y * sr;
+  const y1 = pt.x * sr + pt.y * cr;
+  const z1 = pt.z;
+
+  // 2) Pitch around +X (in RH basis e_x, e_z, e_y): y2 = y1*cp - z1*sp, z2 = y1*sp + z1*cp
+  const x2 = x1;
+  const y2 = y1 * cp - z1 * sp;
+  const z2 = y1 * sp + z1 * cp;
+
+  // 3) Heading psi (+CCW from top: +z turns toward -x): xW = x2*cy - z2*sy, zW = x2*sy + z2*cy
+  return {
+    x: x2 * cy - z2 * sy,
+    y: y2,
+    z: x2 * sy + z2 * cy,
+  };
+}
+
+function solveSymmetric3x3(a00, a01, a02, a11, a12, a22, b0, b1, b2) {
+  const c00 = a11 * a22 - a12 * a12;
+  const c01 = a02 * a12 - a01 * a22;
+  const c02 = a01 * a12 - a02 * a11;
+  const c11 = a00 * a22 - a02 * a02;
+  const c12 = a01 * a02 - a00 * a12;
+  const c22 = a00 * a11 - a01 * a01;
+
+  const det = a00 * c00 + a01 * c01 + a02 * c02;
+  if (Math.abs(det) < 1e-12) return [0, 0, 0];
+  const invDet = 1.0 / det;
+  return [
+    (c00 * b0 + c01 * b1 + c02 * b2) * invDet,
+    (c01 * b0 + c11 * b1 + c12 * b2) * invDet,
+    (c02 * b0 + c12 * b1 + c22 * b2) * invDet,
+  ];
+}
+

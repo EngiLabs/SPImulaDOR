@@ -1,19 +1,16 @@
 // ============================================================================
-// SPImulaDOR — Three.js 3D Kinematic Stick-and-Box Visualizer
-// Coordinate mapping:
-//   Article Right-Handed Basis (e_x, e_z, e_y): +x right, +y up, +z forward.
-//   Three.js Right-Handed Basis (X, Y, Z): +X right, +Y up, -Z into screen.
-//   To display +x_world to the right, +z_world forward (into screen), +y_world up,
-//   AND keep +psi (+CCW from top) turning LEFT on screen without any mirror distortion:
-//     ThreePos(p) = ( +p.x, +p.y, -p.z )!
-//   Proof: At heading=0, +z_world = (0,0,-1)_Three (forward), +x_world = (+1,0,0)_Three (right).
-//   When psi > 0 (turn left), world forward e_z = (-sin psi, 0, cos psi)_world maps to
-//   (-sin psi, 0, -cos psi)_Three -> points forward-LEFT! Pure proper Euclidean mapping!
+// SPImulaDOR — Three.js 3D Kinematic Stick-and-Box Visualizer (v2)
+// Features:
+//   - Honest Foot-Driven 6-DOF Body Pose rendering
+//   - TRUE 3D Joint-Space FK Reachability Cage (4 circular arcs in vertical
+//     planes phi_min, phi_curr, phi_max + exact analytical floor slice y_world=0)
+//   - Ghost Odometry Marker & Dashed Trail (shows what MCU thinks vs where legs
+//     actually pushed the robot!)
 // ============================================================================
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { KINEMATICS_CONSTANTS } from './kinematics.js';
+import { KINEMATICS_CONSTANTS, legToBody } from './kinematics.js';
 
 export function toThreeVec(pt, yOffset = 0) {
   return new THREE.Vector3(pt.x, (pt.y ?? 0) + yOffset, -pt.z);
@@ -25,10 +22,12 @@ export class SpidorScene3D {
     this.engine = engine;
 
     this.followCamera = true;
-    this.showWorkspaceSectors = true;
+    this.showWorkspaceSectors = true; // True floor slice + current leg vertical 4-arc envelope
+    this.show3DWorkspaceCage = false; // Full 3D swept wireframe cage for all 4 legs
     this.showVelocityVectors = true;
     this.showSupportPolygon = true;
     this.showTrails = true;
+    this.showGhostOdom = true;
     this.showICM = true;
 
     this._initRendererAndScene();
@@ -59,10 +58,9 @@ export class SpidorScene3D {
     this.controls.target.set(0, 45, 0);
     this.controls.maxPolarAngle = Math.PI * 0.495;
     this.controls.minDistance = 80;
-    this.controls.maxDistance = 2200;
+    this.controls.maxDistance = 2400;
 
-    // Crisp lighting for clean geometric visibility
-    const ambient = new THREE.AmbientLight(0xdbeafe, 0.75);
+    const ambient = new THREE.AmbientLight(0xdbeafe, 0.78);
     this.scene.add(ambient);
 
     const dirLight = new THREE.DirectionalLight(0xffffff, 1.15);
@@ -77,7 +75,6 @@ export class SpidorScene3D {
   }
 
   _buildFloor() {
-    // 4m x 4m precision millimeter grid (major 100 mm, minor 20 mm)
     const minorGrid = new THREE.GridHelper(4000, 200, 0x1e293b, 0x131c2e);
     minorGrid.position.y = -0.2;
     this.scene.add(minorGrid);
@@ -106,7 +103,6 @@ export class SpidorScene3D {
 
   _createStickCylinder(radius, colorHex) {
     const geom = new THREE.CylinderGeometry(radius, radius, 1.0, 12);
-    // Shift so cylinder goes from (0,0,0) to (0,1,0) for easy two-point alignment
     geom.translate(0, 0.5, 0);
     const mat = new THREE.MeshStandardMaterial({
       color: colorHex,
@@ -130,10 +126,7 @@ export class SpidorScene3D {
   }
 
   _buildRobotStickAndBox() {
-    this.robotGroup = new THREE.Group();
-    this.scene.add(this.robotGroup);
-
-    // Rectangular chassis body (semi-transparent technical box + sharp wireframe edges + heading nose arrow)
+    // Rectangular chassis body
     this.chassisMeshGroup = new THREE.Group();
     this.scene.add(this.chassisMeshGroup);
 
@@ -154,7 +147,6 @@ export class SpidorScene3D {
     );
     this.chassisMeshGroup.add(this.chassisEdges);
 
-    // Forward nose indicator (+z_k) and center pole K marker
     this.noseArrow = new THREE.ArrowHelper(
       new THREE.Vector3(0, 0, -1),
       new THREE.Vector3(0, 0, 0),
@@ -171,8 +163,26 @@ export class SpidorScene3D {
     );
     this.chassisMeshGroup.add(poleSphere);
 
-    // 4 Three-DOF "Stick" Legs: Coxa L0 (cyan/blue), Femur L1 (silver/slate), Tibia L2 (leg color)
-    // Joint spheres at Hip (phi), Alpha joint, Knee (beta), and Foot tip M_i
+    // Ghost wireframe frame showing Controller's Expected Dead-Reckoning Odometry!
+    this.ghostChassisGroup = new THREE.Group();
+    this.ghostEdges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(this.chassisBoxGeom),
+      new THREE.LineDashedMaterial({ color: 0xa855f7, dashSize: 6, gapSize: 4, transparent: true, opacity: 0.55 })
+    );
+    this.ghostEdges.computeLineDistances();
+    this.ghostChassisGroup.add(this.ghostEdges);
+    this.ghostNoseArrow = new THREE.ArrowHelper(
+      new THREE.Vector3(0, 0, -1),
+      new THREE.Vector3(0, 0, 0),
+      48,
+      0xa855f7,
+      9,
+      5
+    );
+    this.ghostChassisGroup.add(this.ghostNoseArrow);
+    this.scene.add(this.ghostChassisGroup);
+
+    // 4 Three-DOF "Stick" Legs + True Reachability Envelopes
     this.legVisuals = [];
     for (let i = 0; i < 4; i++) {
       const cfg = this.engine.legs[i];
@@ -191,7 +201,6 @@ export class SpidorScene3D {
         new THREE.MeshStandardMaterial({ color: col, emissive: col, emissiveIntensity: 0.35 })
       );
 
-      // Stance anchor ring on the floor + red slip vector line from anchor to actual foot!
       const anchorRing = new THREE.Mesh(
         new THREE.RingGeometry(4.5, 7.0, 20),
         new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide, transparent: true, opacity: 0.85 })
@@ -202,14 +211,20 @@ export class SpidorScene3D {
       const slipLine = this._makeLine([new THREE.Vector3(), new THREE.Vector3()], 0xef4444);
       slipLine.visible = false;
 
-      // Steered neutral axis line (H_i -> neutral foot along currPhi0) & chord target line on floor
-      const steerAxisLine = this._makeLine([new THREE.Vector3(), new THREE.Vector3()], col, 0.45, true);
+      const steerAxisLine = this._makeLine([new THREE.Vector3(), new THREE.Vector3()], col, 0.5, true);
+
+      // Actual physical push velocity arrow of foot in body frame (orange)
       const footVelArrow = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(), 30, 0xf97316, 8, 5);
 
-      // Workspace ring sector [R_min..R_max] x [phiMin..phiMax] on the floor
-      const sectorLine = this._makeLine([new THREE.Vector3(), new THREE.Vector3()], col, 0.28);
+      // 1) TRUE floor intersection contour (exact slice of 3D FK joint limits with y_world = 0)
+      const floorSliceLine = this._makeLine([new THREE.Vector3(), new THREE.Vector3()], col, 0.55);
 
-      // Foot world trail
+      // 2) TRUE vertical 4-arc planar reachability profile in the leg's CURRENT phi_i plane!
+      const currPlaneEnvelope = this._makeLine([new THREE.Vector3(), new THREE.Vector3()], col, 0.32, true);
+
+      // 3) Full 3D swept reachability cage (end-cap 4-arc loops at phi_min & phi_max + 4 swept corner arcs)
+      const cageLines = Array.from({ length: 6 }, () => this._makeLine([new THREE.Vector3(), new THREE.Vector3()], col, 0.24));
+
       const trailLine = this._makeLine([new THREE.Vector3(), new THREE.Vector3()], col, 0.65);
 
       this.scene.add(
@@ -224,8 +239,10 @@ export class SpidorScene3D {
         slipLine,
         steerAxisLine,
         footVelArrow,
-        sectorLine,
-        trailLine
+        floorSliceLine,
+        currPlaneEnvelope,
+        trailLine,
+        ...cageLines
       );
 
       this.legVisuals.push({
@@ -240,14 +257,15 @@ export class SpidorScene3D {
         slipLine,
         steerAxisLine,
         footVelArrow,
-        sectorLine,
+        floorSliceLine,
+        currPlaneEnvelope,
+        cageLines,
         trailLine,
       });
     }
   }
 
   _buildOverlays() {
-    // Support polygon fill & outline on y = 0.4 mm
     this.supportOutline = this._makeLine([new THREE.Vector3(), new THREE.Vector3()], 0x22c55e, 0.9);
     this.scene.add(this.supportOutline);
 
@@ -262,7 +280,6 @@ export class SpidorScene3D {
     this.supportMesh = new THREE.Mesh(this.supportMeshGeom, this.supportMeshMat);
     this.scene.add(this.supportMesh);
 
-    // Center of Mass vertical plumb line & floor projection cross/dot
     this.comPlumbLine = this._makeLine([new THREE.Vector3(), new THREE.Vector3()], 0xfacc15, 0.7, true);
     this.comFloorDot = new THREE.Mesh(
       new THREE.SphereGeometry(4.5, 14, 14),
@@ -270,15 +287,16 @@ export class SpidorScene3D {
     );
     this.scene.add(this.comPlumbLine, this.comFloorDot);
 
-    // Body linear velocity vector V_K arrow
+    // Actual realized body velocity arrow (cyan) & Commanded target velocity arrow (purple)
     this.bodyVelArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, -1), new THREE.Vector3(), 40, 0x38bdf8, 11, 6);
-    this.scene.add(this.bodyVelArrow);
+    this.cmdVelArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, -1), new THREE.Vector3(), 40, 0xa855f7, 9, 5);
+    this.scene.add(this.bodyVelArrow, this.cmdVelArrow);
 
-    // Body odometry trail on floor
-    this.bodyTrailLine = this._makeLine([new THREE.Vector3(), new THREE.Vector3()], 0x94a3b8, 0.55);
-    this.scene.add(this.bodyTrailLine);
+    // Actual foot-driven body trail (bright cyan-white) & Expected controller odometry trail (purple dashed)
+    this.bodyTrailLine = this._makeLine([new THREE.Vector3(), new THREE.Vector3()], 0x38bdf8, 0.85);
+    this.expectedTrailLine = this._makeLine([new THREE.Vector3(), new THREE.Vector3()], 0xa855f7, 0.65, true);
+    this.scene.add(this.bodyTrailLine, this.expectedTrailLine);
 
-    // Instantaneous Center of Velocity (МЦС C) marker + radial rays to stance feet
     this.icmGroup = new THREE.Group();
     const icmPole = new THREE.Mesh(
       new THREE.CylinderGeometry(2.0, 2.0, 45, 12),
@@ -291,7 +309,6 @@ export class SpidorScene3D {
     this.icmGroup.visible = false;
     this.scene.add(this.icmGroup);
 
-    // GOTO_DELTA target marker on floor
     this.gotoMarker = new THREE.Mesh(
       new THREE.RingGeometry(10, 14, 24),
       new THREE.MeshBasicMaterial({ color: 0xa855f7, side: THREE.DoubleSide })
@@ -303,7 +320,7 @@ export class SpidorScene3D {
   }
 
   _updateGeometryPoints(lineObj, points3D) {
-    if (points3D.length < 2) {
+    if (!points3D || points3D.length < 2) {
       lineObj.visible = false;
       return;
     }
@@ -319,15 +336,12 @@ export class SpidorScene3D {
     const center = toThreeVec(this.engine.bodyToWorldPoint({ x: 0, y: 0, z: 0 }));
     this.controls.target.set(center.x, 35, center.z);
     if (preset === 'top') {
-      // Pure overhead XZ plane view (+X right, +Z up on screen!)
-      this.camera.position.set(center.x, 460, center.z + 0.01);
+      this.camera.position.set(center.x, 480, center.z + 0.01);
     } else if (preset === 'side') {
-      // Right profile view
-      this.camera.position.set(center.x + 380, 95, center.z);
+      this.camera.position.set(center.x + 390, 95, center.z);
     } else if (preset === 'front') {
-      this.camera.position.set(center.x, 110, center.z - 360);
+      this.camera.position.set(center.x, 110, center.z - 370);
     } else {
-      // Isometric 3/4 view
       this.camera.position.set(center.x + 250, 220, center.z + 270);
     }
     this.controls.update();
@@ -336,7 +350,7 @@ export class SpidorScene3D {
   syncWithEngine() {
     const eng = this.engine;
 
-    // 1. Update Rectangular Chassis Box Pose & Scale
+    // 1. Update True Foot-Driven Rectangular Chassis Box
     const widthX = Math.max(26, eng.chassisParams.hipOffsetX * 2.0);
     const lengthZ = Math.max(38, eng.chassisParams.hipOffsetZ * 2.0);
     const thickY = eng.chassisParams.bodyThicknessY;
@@ -347,7 +361,6 @@ export class SpidorScene3D {
     const originW = toThreeVec(eng.bodyToWorldPoint({ x: 0, y: 0, z: 0 }));
     const exW = toThreeVec(eng.bodyToWorldPoint({ x: 1, y: 0, z: 0 })).sub(originW).normalize();
     const eyW = toThreeVec(eng.bodyToWorldPoint({ x: 0, y: 1, z: 0 })).sub(originW).normalize();
-    // In Three.js, body +z maps to local -Z of the box, so local +Z of Three.js is -ez_body!
     const ezMinusW = originW.clone().sub(toThreeVec(eng.bodyToWorldPoint({ x: 0, y: 0, z: 1 }))).normalize();
 
     const rotMat = new THREE.Matrix4().makeBasis(exW, eyW, ezMinusW);
@@ -355,7 +368,18 @@ export class SpidorScene3D {
     this.chassisMeshGroup.quaternion.setFromRotationMatrix(rotMat);
     this.noseArrow.setLength(Math.max(45, lengthZ * 0.5 + 28), 12, 7);
 
-    // Follow camera smoothly with robot translation
+    // Update Ghost Expected Odometry Box (shows divergence when legs slip or steer clamps!)
+    const odomDist = Math.hypot(eng.expectedOdomPose.x - eng.worldPose.x, eng.expectedOdomPose.z - eng.worldPose.z);
+    const odomYawDiff = Math.abs(eng.expectedOdomPose.psi - eng.worldPose.psi);
+    if (this.showGhostOdom && (odomDist > 4.0 || odomYawDiff > 0.04)) {
+      this.ghostEdges.scale.set(widthX, thickY, lengthZ);
+      this.ghostChassisGroup.position.set(eng.expectedOdomPose.x, -KINEMATICS_CONSTANTS.HOME_Y, -eng.expectedOdomPose.z);
+      this.ghostChassisGroup.rotation.set(0, eng.expectedOdomPose.psi, 0);
+      this.ghostChassisGroup.visible = true;
+    } else {
+      this.ghostChassisGroup.visible = false;
+    }
+
     if (this.followCamera) {
       const delta = new THREE.Vector3(originW.x - this._lastFollowTarget.x, 0, originW.z - this._lastFollowTarget.z);
       this.camera.position.add(delta);
@@ -363,7 +387,7 @@ export class SpidorScene3D {
     }
     this._lastFollowTarget.copy(originW);
 
-    // 2. Update 4 Stick Legs, Anchors, Slip Vectors, Workspace Sectors & Velocity Arrows
+    // 2. Update 4 Stick Legs & True FK Reachability Boundaries
     for (let i = 0; i < 4; i++) {
       const cfg = eng.legs[i];
       const tel = eng.legTelemetry[i];
@@ -385,18 +409,17 @@ export class SpidorScene3D {
       vis.kneeJoint.position.copy(pKnee);
       vis.footTip.position.copy(pFoot);
 
-      // Highlight clamped/IK-fault joints in bright red so hardware limits are immediately obvious!
       const anyClamp = tel.ikStatus !== 'OK' || tel.clampedFlags.phi || tel.clampedFlags.alpha || tel.clampedFlags.beta;
       vis.tibiaStick.material.color.set(anyClamp ? 0xef4444 : cfg.color);
 
-      // Stance anchor & ground-truth slip line
+      // Stance anchor & ground-truth slip vector
       if (tel.anchorWorld) {
         const pAnc = toThreeVec(tel.anchorWorld, 0.5);
         vis.anchorRing.position.copy(pAnc);
         vis.anchorRing.visible = true;
 
         if (tel.slipNormMm > 0.3) {
-          this._updateGeometryPoints(vis.slipLine, [pAnc, new THREE.Vector3(pFoot.x, 0.8, pFoot.z)]);
+          this._updateGeometryPoints(vis.slipLine, [pAnc, new THREE.Vector3(pFoot.x, 0.9, pFoot.z)]);
         } else {
           vis.slipLine.visible = false;
         }
@@ -405,50 +428,79 @@ export class SpidorScene3D {
         vis.slipLine.visible = false;
       }
 
-      // Steered base axis on floor (from hip ground projection along currPhi0)
-      if (this.showWorkspaceSectors) {
+      // TRUE FK Workspace Visualization
+      const env = eng.workspaceEnvelopes[i];
+      if (this.showWorkspaceSectors && env) {
+        // Steered base axis on floor along currPhi0
         const nb = {
-          x: cfg.hipX + cfg.s * (KINEMATICS_CONSTANTS.HOME_R + 22) * Math.cos(tel.currPhi0),
-          y: -eng.worldPose.y,
-          z: cfg.hipZ + (KINEMATICS_CONSTANTS.HOME_R + 22) * Math.sin(tel.currPhi0),
+          x: cfg.hipX + cfg.s * (KINEMATICS_CONSTANTS.HOME_R + 25) * Math.cos(tel.currPhi0),
+          y: 0,
+          z: cfg.hipZ + (KINEMATICS_CONSTANTS.HOME_R + 25) * Math.sin(tel.currPhi0),
         };
         const pHipFloor = new THREE.Vector3(pHip.x, 0.6, pHip.z);
         const pSteerEnd = toThreeVec(eng.bodyToWorldPoint(nb));
         pSteerEnd.y = 0.6;
         this._updateGeometryPoints(vis.steerAxisLine, [pHipFloor, pSteerEnd]);
 
-        // Workspace sector D_i eq. (3.9): [R_min..R_max] x [phiMin..phiMax]
-        const sectorPts = [];
-        const steps = 18;
-        for (let k = 0; k <= steps; k++) {
-          const phi = cfg.phiMinRad + (k / steps) * (cfg.phiMaxRad - cfg.phiMinRad);
-          const wp = eng.bodyToWorldPoint({
-            x: cfg.hipX + cfg.s * KINEMATICS_CONSTANTS.R_MAX * Math.cos(phi),
-            y: 0,
-            z: cfg.hipZ + KINEMATICS_CONSTANTS.R_MAX * Math.sin(phi),
-          });
-          sectorPts.push(new THREE.Vector3(wp.x, 0.3, -wp.z));
+        // (A) Exact intersection contour of true 3D joint-limit volume with floor y_world = 0
+        const slice = eng.computeLegTrueFloorSliceWorld(i, 28);
+        if (slice && slice.contour.length >= 3) {
+          const pts3D = slice.contour.map((p) => toThreeVec(p));
+          this._updateGeometryPoints(vis.floorSliceLine, pts3D);
+        } else {
+          vis.floorSliceLine.visible = false;
         }
-        for (let k = steps; k >= 0; k--) {
-          const phi = cfg.phiMinRad + (k / steps) * (cfg.phiMaxRad - cfg.phiMinRad);
-          const wp = eng.bodyToWorldPoint({
-            x: cfg.hipX + cfg.s * KINEMATICS_CONSTANTS.R_MIN * Math.cos(phi),
-            y: 0,
-            z: cfg.hipZ + KINEMATICS_CONSTANTS.R_MIN * Math.sin(phi),
-          });
-          sectorPts.push(new THREE.Vector3(wp.x, 0.3, -wp.z));
-        }
-        sectorPts.push(sectorPts[0].clone());
-        this._updateGeometryPoints(vis.sectorLine, sectorPts);
+
+        // (B) Exact 4-arc curvilinear reachability boundary in the leg's CURRENT vertical plane phi_i!
+        const curPhi = tel.actualAngles.phi;
+        const sp = Math.sin(curPhi);
+        const cp = Math.cos(curPhi);
+        const planePts = env.loop.map((ry) => {
+          const bPt = legToBody(cfg, { x: ry.R * sp, y: ry.y, z: ry.R * cp });
+          return toThreeVec(eng.bodyToWorldPoint(bPt));
+        });
+        this._updateGeometryPoints(vis.currPlaneEnvelope, planePts);
       } else {
         vis.steerAxisLine.visible = false;
-        vis.sectorLine.visible = false;
+        vis.floorSliceLine.visible = false;
+        vis.currPlaneEnvelope.visible = false;
       }
 
-      // Foot relative velocity arrow v_i^{(k)}
-      const vMag = Math.hypot(tel.relVelBody.x, tel.relVelBody.z);
-      if (this.showVelocityVectors && vMag > 1.5) {
-        const vw = eng.bodyVecToWorld(tel.relVelBody.x, tel.relVelBody.z);
+      // Optional Full 3D Reachability Swept Cage (end-cap 4-arc loops at phiMin & phiMax + 4 corner arcs)
+      if (this.show3DWorkspaceCage && env) {
+        const lim = env.limits;
+        const phiLo = eng.ablations.hardwareServoClamp ? lim.phiMin : KINEMATICS_CONSTANTS.PHI_MIN;
+        const phiHi = eng.ablations.hardwareServoClamp ? lim.phiMax : KINEMATICS_CONSTANTS.PHI_MAX;
+
+        const buildPlaneLoopAtPhi = (phiVal) => {
+          const sp = Math.sin(phiVal), cp = Math.cos(phiVal);
+          return env.loop.map((ry) => toThreeVec(eng.bodyToWorldPoint(legToBody(cfg, { x: ry.R * sp, y: ry.y, z: ry.R * cp }))));
+        };
+
+        this._updateGeometryPoints(vis.cageLines[0], buildPlaneLoopAtPhi(phiLo));
+        this._updateGeometryPoints(vis.cageLines[1], buildPlaneLoopAtPhi(phiHi));
+
+        // 4 corner/extremum points of env.loop swept across [phiLo..phiHi]
+        const nArc = 26; // matches samplesPerArc in _rebuildWorkspaceEnvelopes
+        const cornerIndices = [0, nArc, 2 * nArc, 3 * nArc];
+        for (let cIdx = 0; cIdx < 4; cIdx++) {
+          const ry = env.loop[cornerIndices[cIdx]] || env.loop[0];
+          const arcPts = [];
+          for (let s = 0; s <= 18; s++) {
+            const phi = phiLo + (s / 18) * (phiHi - phiLo);
+            const bPt = legToBody(cfg, { x: ry.R * Math.sin(phi), y: ry.y, z: ry.R * Math.cos(phi) });
+            arcPts.push(toThreeVec(eng.bodyToWorldPoint(bPt)));
+          }
+          this._updateGeometryPoints(vis.cageLines[2 + cIdx], arcPts);
+        }
+      } else {
+        vis.cageLines.forEach((l) => { l.visible = false; });
+      }
+
+      // Actual physical foot velocity arrow in body frame
+      const vMag = Math.hypot(tel.actualPushVelBody.x, tel.actualPushVelBody.z);
+      if (this.showVelocityVectors && vMag > 1.5 && !tel.inSwing) {
+        const vw = eng.bodyVecToWorld(tel.actualPushVelBody.x, tel.actualPushVelBody.z);
         const dir3 = new THREE.Vector3(vw.x, 0, -vw.z).normalize();
         vis.footVelArrow.position.set(pFoot.x, Math.max(2.0, pFoot.y), pFoot.z);
         vis.footVelArrow.setDirection(dir3);
@@ -458,7 +510,6 @@ export class SpidorScene3D {
         vis.footVelArrow.visible = false;
       }
 
-      // Foot world 3D trajectory trail
       if (this.showTrails && st.footTrail.length >= 2) {
         const pts = st.footTrail.map((pt) => toThreeVec(pt));
         this._updateGeometryPoints(vis.trailLine, pts);
@@ -507,26 +558,44 @@ export class SpidorScene3D {
       this.comPlumbLine.visible = false;
     }
 
-    // 4. Body Velocity Arrow V_K & Odometry Trail
-    const bodyVMag = Math.hypot(eng.effectiveTwist.vx, eng.effectiveTwist.vz);
-    if (this.showVelocityVectors && bodyVMag > 1.5) {
-      const bvw = eng.bodyVecToWorld(eng.effectiveTwist.vx, eng.effectiveTwist.vz);
+    // 4. Realized Body Velocity Arrow (Cyan) vs Commanded Velocity Arrow (Purple) & Trails
+    const realVMag = Math.hypot(eng.realizedTwistBody.vx, eng.realizedTwistBody.vz);
+    if (this.showVelocityVectors && realVMag > 1.5) {
+      const bvw = eng.bodyVecToWorld(eng.realizedTwistBody.vx, eng.realizedTwistBody.vz);
       this.bodyVelArrow.position.copy(originW);
       this.bodyVelArrow.setDirection(new THREE.Vector3(bvw.x, 0, -bvw.z).normalize());
-      this.bodyVelArrow.setLength(Math.min(95, bodyVMag * 0.65), 11, 6);
+      this.bodyVelArrow.setLength(Math.min(100, realVMag * 0.7), 11, 6);
       this.bodyVelArrow.visible = true;
     } else {
       this.bodyVelArrow.visible = false;
     }
 
+    const cmdVMag = Math.hypot(eng.effectiveTwist.vx, eng.effectiveTwist.vz);
+    if (this.showVelocityVectors && this.showGhostOdom && cmdVMag > 1.5) {
+      const cvw = eng.bodyVecToWorld(eng.effectiveTwist.vx, eng.effectiveTwist.vz);
+      this.cmdVelArrow.position.copy(originW).add(new THREE.Vector3(0, 4, 0));
+      this.cmdVelArrow.setDirection(new THREE.Vector3(cvw.x, 0, -cvw.z).normalize());
+      this.cmdVelArrow.setLength(Math.min(100, cmdVMag * 0.7), 9, 5);
+      this.cmdVelArrow.visible = true;
+    } else {
+      this.cmdVelArrow.visible = false;
+    }
+
     if (this.showTrails && eng.bodyTrail.length >= 2) {
-      const bPts = eng.bodyTrail.map((p) => new THREE.Vector3(p.x, 0.4, -p.z));
+      const bPts = eng.bodyTrail.map((p) => new THREE.Vector3(p.x, 0.5, -p.z));
       this._updateGeometryPoints(this.bodyTrailLine, bPts);
     } else {
       this.bodyTrailLine.visible = false;
     }
 
-    // 5. Instantaneous Center of Velocity (МЦС C) eq. (4.4)
+    if (this.showTrails && this.showGhostOdom && eng.expectedTrail.length >= 2) {
+      const ePts = eng.expectedTrail.map((p) => new THREE.Vector3(p.x, 0.4, -p.z));
+      this._updateGeometryPoints(this.expectedTrailLine, ePts);
+    } else {
+      this.expectedTrailLine.visible = false;
+    }
+
+    // 5. Instantaneous Center of Velocity (МЦС C)
     const icm = eng.getInstantaneousCenterWorld();
     if (this.showICM && icm) {
       const icmPos = new THREE.Vector3(icm.worldX, 0, -icm.worldZ);
@@ -546,7 +615,6 @@ export class SpidorScene3D {
       this.icmGroup.visible = false;
     }
 
-    // 6. GOTO_DELTA floor target ring
     if (eng.gotoState.targetWorld) {
       this.gotoMarker.position.set(eng.gotoState.targetWorld.x, 0.8, -eng.gotoState.targetWorld.z);
       this.gotoMarker.visible = true;

@@ -187,22 +187,27 @@ document.getElementById('btn-run-goto').addEventListener('click', () => {
   engine.setGotoDelta(dx, dz, dpsiDeg * DEG2RAD, 85.0);
 });
 
-// --- Bind Chassis Hip Dimensions ---
+// --- Bind Chassis Hip Dimensions & Max Steer Phi ---
 const slHipX = document.getElementById('sl-hipx');
 const slHipZ = document.getElementById('sl-hipz');
+const slMaxSteer = document.getElementById('sl-maxsteer');
 const chkFwZeroHip = document.getElementById('chk-fw-zero-hip');
 const valHipX = document.getElementById('val-hipx');
 const valHipZ = document.getElementById('val-hipz');
+const valMaxSteer = document.getElementById('val-maxsteer');
 
 function updateChassisFromUI() {
   const hx = parseFloat(slHipX.value);
   const hz = parseFloat(slHipZ.value);
+  const maxSteerDeg = parseFloat(slMaxSteer.value);
   valHipX.textContent = `${hx} мм`;
   valHipZ.textContent = `${hz} мм`;
-  engine.updateChassisDimensions(hx, hz, chkFwZeroHip.checked);
+  valMaxSteer.textContent = `${maxSteerDeg.toFixed(1)}°`;
+  engine.updateChassisDimensions(hx, hz, chkFwZeroHip.checked, maxSteerDeg * DEG2RAD);
 }
 slHipX.addEventListener('input', updateChassisFromUI);
 slHipZ.addEventListener('input', updateChassisFromUI);
+slMaxSteer.addEventListener('input', updateChassisFromUI);
 chkFwZeroHip.addEventListener('change', updateChassisFromUI);
 
 // --- Bind Playback & Top Bar ---
@@ -281,6 +286,9 @@ document.querySelectorAll('[data-ablation]').forEach((chk) => {
   chk.addEventListener('change', () => {
     const key = chk.dataset.ablation;
     engine.ablations[key] = chk.checked;
+    if (key === 'hardwareServoClamp') {
+      engine._rebuildWorkspaceEnvelopes();
+    }
     if (engine.mode === 'IDLE') engine.applyStaticPose();
   });
 });
@@ -354,7 +362,9 @@ const badgeTime = document.getElementById('badge-time');
 const valLsqRms = document.getElementById('val-lsq-rms');
 const valLsqU = document.getElementById('val-lsq-u');
 const valOdomXz = document.getElementById('val-odom-xz');
+const valExpXz = document.getElementById('val-exp-xz');
 const valOdomPsi = document.getElementById('val-odom-psi');
+const valRealTwist = document.getElementById('val-real-twist');
 const valEffTwist = document.getElementById('val-eff-twist');
 const valIcmBody = document.getElementById('val-icm-body');
 const valComMargin = document.getElementById('val-com-margin');
@@ -412,7 +422,9 @@ function updateTelemetryDOM() {
   }
 
   valOdomXz.textContent = `${engine.worldPose.x.toFixed(1)}, ${engine.worldPose.z.toFixed(1)} мм`;
-  valOdomPsi.textContent = `${(engine.worldPose.psi * RAD2DEG).toFixed(1)}°`;
+  valExpXz.textContent = `${engine.expectedOdomPose.x.toFixed(1)}, ${engine.expectedOdomPose.z.toFixed(1)} мм`;
+  valOdomPsi.textContent = `${(engine.worldPose.psi * RAD2DEG).toFixed(1)}° (γ=${(engine.worldPose.roll * RAD2DEG).toFixed(1)}° ϑ=${(engine.worldPose.pitch * RAD2DEG).toFixed(1)}°)`;
+  valRealTwist.textContent = `${engine.realizedTwistBody.vx.toFixed(0)}, ${engine.realizedTwistBody.vz.toFixed(0)} мм/с, ${engine.realizedTwistBody.omega.toFixed(2)}`;
   valEffTwist.textContent = `${engine.effectiveTwist.vx.toFixed(0)}, ${engine.effectiveTwist.vz.toFixed(0)} мм/с, ${engine.effectiveTwist.omega.toFixed(2)}`;
 
   const icm = engine.getInstantaneousCenterWorld();
