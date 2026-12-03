@@ -552,24 +552,27 @@ export class SpidorSimulatorEngine {
   }
 
   _computeStaticLegKinematics() {
-    // Mirrors firmware GaitController::applyBodyPoseStatic() in gait_controller.cpp lines 219-244!
+    // Mirrors firmware GaitController::applyBodyPoseStatic() in gait_controller.cpp!
     const { dx, dy, dz, roll, pitch, yaw } = this.bodyPose;
     const cr = Math.cos(roll), sr = Math.sin(roll);
     const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
 
     for (let leg = 0; leg < 4; leg++) {
       const mathCfg = this.mathLegs[leg];
       const currPhi0 = this.steerState[leg].currPhi0;
       const neutral = getNeutralFootBody(mathCfg, currPhi0);
 
-      const px = neutral.x - dx;
+      const tx = neutral.x - dx;
+      const tz = neutral.z - dz;
+      const px =  tx * cy + tz * sy;
       const py = KINEMATICS_CONSTANTS.HOME_Y - dy;
-      const pz = neutral.z - dz;
+      const pz = -tx * sy + tz * cy;
 
       const yRot = py * cr * cp - px * sr + pz * sp;
       const lp = bodyToLeg(mathCfg, { x: px, y: 0, z: pz });
       const rFromHip = clamp(Math.hypot(lp.x, lp.z), KINEMATICS_CONSTANTS.R_MIN, KINEMATICS_CONSTANTS.R_MAX);
-      const phiFromHip = Math.atan2(lp.x, lp.z);
+      const phiFromHip = clamp(Math.atan2(lp.x, lp.z), this.legs[leg].phiMinRad, this.legs[leg].phiMaxRad);
 
       const yClamped = clamp(yRot, KINEMATICS_CONSTANTS.Y_MIN, KINEMATICS_CONSTANTS.Y_MAX);
       const planar = solvePlanarIK(rFromHip - KINEMATICS_CONSTANTS.L0, yClamped);
@@ -579,7 +582,7 @@ export class SpidorSimulatorEngine {
       this.legTelemetry[leg].yCmd = yClamped;
       this._commitLegAngles(
         leg,
-        { phi: clamp(phiFromHip - yaw, this.legs[leg].phiMinRad, this.legs[leg].phiMaxRad), alpha: planar.alpha, beta: planar.beta },
+        { phi: phiFromHip, alpha: planar.alpha, beta: planar.beta },
         planar.status
       );
     }
@@ -850,6 +853,7 @@ export class SpidorSimulatorEngine {
     const { dx, dy, dz, roll, pitch, yaw } = this.bodyPose;
     const cr = Math.cos(roll), sr = Math.sin(roll);
     const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
 
     let anyReorienting = false;
     const newlyLandedLegs = [];
@@ -921,15 +925,17 @@ export class SpidorSimulatorEngine {
         st.lastFootX = footX;
         st.lastFootZ = footZ;
 
-        const cmdX = footX + comShiftX;
-        const cmdZ = footZ;
+        const tx = (footX + comShiftX) - dx;
+        const tz = footZ - dz;
+        const cmdX = tx * cy + tz * sy;
+        const cmdZ = -tx * sy + tz * cy;
         const lp = bodyToLeg(mathCfg, { x: cmdX, y: 0, z: cmdZ });
 
         phiCmd = clamp(Math.atan2(lp.x, lp.z), cfg.phiMinRad, cfg.phiMaxRad);
         rCmd = Math.hypot(lp.x, lp.z) + rExtra;
         st.lastPhiCmd = phiCmd;
 
-        yCmd = yCmd * cr * cp - (cmdX - dx) * sr + (cmdZ - dz) * sp;
+        yCmd = yCmd * cr * cp - cmdX * sr + cmdZ * sp;
       } else {
         // Legacy pure-phi ablation mode (without orthogonal radial compensation)
         if (legPhase < this.swingRatio) {
@@ -974,6 +980,7 @@ export class SpidorSimulatorEngine {
         st.lastPhiCmd = phiCmd;
         const footNeutral = getNeutralFootBody(mathCfg, phiCmd);
         yCmd = yCmd * cr * cp - (footNeutral.x - dx) * sr + (footNeutral.z - dz) * sp;
+        phiCmd = clamp(phiCmd - mathCfg.s * yaw, cfg.phiMinRad, cfg.phiMaxRad);
       }
 
       if (Math.abs(st.currPhi0 - st.targetPhi0) > 0.02) {
@@ -1000,7 +1007,7 @@ export class SpidorSimulatorEngine {
 
       this._commitLegAngles(
         leg,
-        { phi: phiCmd - yaw, alpha: planar.alpha, beta: planar.beta },
+        { phi: phiCmd, alpha: planar.alpha, beta: planar.beta },
         planar.status
       );
 
