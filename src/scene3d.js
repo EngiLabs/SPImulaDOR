@@ -10,7 +10,7 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { KINEMATICS_CONSTANTS, legToBody } from './kinematics.js';
+import { KINEMATICS_CONSTANTS, legToBody, getNeutralFootBody } from './kinematics.js';
 
 export function toThreeVec(pt, yOffset = 0) {
   return new THREE.Vector3(pt.x, (pt.y ?? 0) + yOffset, -pt.z);
@@ -431,12 +431,9 @@ export class SpidorScene3D {
       // TRUE FK Workspace Visualization
       const env = eng.workspaceEnvelopes[i];
       if (this.showWorkspaceSectors && env) {
-        // Steered base axis on floor along currPhi0
-        const nb = {
-          x: cfg.hipX + cfg.s * (KINEMATICS_CONSTANTS.HOME_R + 25) * Math.cos(tel.currPhi0),
-          y: 0,
-          z: cfg.hipZ + (KINEMATICS_CONSTANTS.HOME_R + 25) * Math.sin(tel.currPhi0),
-        };
+        // Steered base axis on floor along currPhi0 (relative to 45-deg neutral mount!)
+        const nb2d = getNeutralFootBody(cfg, tel.currPhi0, KINEMATICS_CONSTANTS.HOME_R + 25);
+        const nb = { x: nb2d.x, y: 0, z: nb2d.z };
         const pHipFloor = new THREE.Vector3(pHip.x, 0.6, pHip.z);
         const pSteerEnd = toThreeVec(eng.bodyToWorldPoint(nb));
         pSteerEnd.y = 0.6;

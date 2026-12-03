@@ -187,26 +187,31 @@ document.getElementById('btn-run-goto').addEventListener('click', () => {
   engine.setGotoDelta(dx, dz, dpsiDeg * DEG2RAD, 85.0);
 });
 
-// --- Bind Chassis Hip Dimensions & Max Steer Phi ---
+// --- Bind Chassis Hip Dimensions, Mount Angle & Max Steer Phi ---
 const slHipX = document.getElementById('sl-hipx');
 const slHipZ = document.getElementById('sl-hipz');
+const slMount = document.getElementById('sl-mount');
 const slMaxSteer = document.getElementById('sl-maxsteer');
 const chkFwZeroHip = document.getElementById('chk-fw-zero-hip');
 const valHipX = document.getElementById('val-hipx');
 const valHipZ = document.getElementById('val-hipz');
+const valMount = document.getElementById('val-mount');
 const valMaxSteer = document.getElementById('val-maxsteer');
 
 function updateChassisFromUI() {
   const hx = parseFloat(slHipX.value);
   const hz = parseFloat(slHipZ.value);
+  const mountDeg = parseFloat(slMount.value);
   const maxSteerDeg = parseFloat(slMaxSteer.value);
   valHipX.textContent = `${hx} мм`;
   valHipZ.textContent = `${hz} мм`;
+  valMount.textContent = `${mountDeg}°`;
   valMaxSteer.textContent = `${maxSteerDeg.toFixed(1)}°`;
-  engine.updateChassisDimensions(hx, hz, chkFwZeroHip.checked, maxSteerDeg * DEG2RAD);
+  engine.updateChassisDimensions(hx, hz, chkFwZeroHip.checked, maxSteerDeg * DEG2RAD, mountDeg * DEG2RAD);
 }
 slHipX.addEventListener('input', updateChassisFromUI);
 slHipZ.addEventListener('input', updateChassisFromUI);
+slMount.addEventListener('input', updateChassisFromUI);
 slMaxSteer.addEventListener('input', updateChassisFromUI);
 chkFwZeroHip.addEventListener('change', updateChassisFromUI);
 

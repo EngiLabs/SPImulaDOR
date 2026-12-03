@@ -90,9 +90,21 @@ export const DEFAULT_CHASSIS = {
   hipOffsetX: 42.0, // mm half-width to hip phi-axis (set 0 to match raw config.h)
   hipOffsetZ: 65.0, // mm half-length to hip phi-axis (set 0 to match raw config.h)
   bodyThicknessY: 28.0, // mm visual rectangular body thickness
+  mountAngleDeg: 45.0,  // deg neutral phi=0 mounting angle relative to lateral side face
 };
 
-export function buildLegConfigs(hipOffsetX = DEFAULT_CHASSIS.hipOffsetX, hipOffsetZ = DEFAULT_CHASSIS.hipOffsetZ) {
+export function wrapPi(a) {
+  let res = a;
+  while (res > K_PI) res -= 2.0 * K_PI;
+  while (res < -K_PI) res += 2.0 * K_PI;
+  return res;
+}
+
+export function buildLegConfigs(
+  hipOffsetX = DEFAULT_CHASSIS.hipOffsetX,
+  hipOffsetZ = DEFAULT_CHASSIS.hipOffsetZ,
+  mountAngleRad = DEFAULT_CHASSIS.mountAngleDeg * DEG2RAD
+) {
   return [
     {
       index: LEG_ID.RF,
@@ -106,6 +118,7 @@ export function buildLegConfigs(hipOffsetX = DEFAULT_CHASSIS.hipOffsetX, hipOffs
       isFront: true,
       s:  1, // side sign s_i (+1 right, -1 left)
       p:  1, // longitudinal sign p_i (+1 front, -1 rear)
+      gamma0Rad: +mountAngleRad, // +45 deg forward from +x side face
       phiMinRad: phiMinFromCalib(SERVO_CALIBRATIONS[LEG_ID.RF].phi), // -44 deg
       phiMaxRad: phiMaxFromCalib(SERVO_CALIBRATIONS[LEG_ID.RF].phi), // +44 deg
       calib: SERVO_CALIBRATIONS[LEG_ID.RF],
@@ -122,6 +135,7 @@ export function buildLegConfigs(hipOffsetX = DEFAULT_CHASSIS.hipOffsetX, hipOffs
       isFront: true,
       s: -1,
       p:  1,
+      gamma0Rad: +mountAngleRad, // +45 deg forward from -x side face
       phiMinRad: phiMinFromCalib(SERVO_CALIBRATIONS[LEG_ID.LF].phi), // -51 deg
       phiMaxRad: phiMaxFromCalib(SERVO_CALIBRATIONS[LEG_ID.LF].phi), // +37 deg
       calib: SERVO_CALIBRATIONS[LEG_ID.LF],
@@ -138,6 +152,7 @@ export function buildLegConfigs(hipOffsetX = DEFAULT_CHASSIS.hipOffsetX, hipOffs
       isFront: false,
       s:  1,
       p: -1,
+      gamma0Rad: -mountAngleRad, // -45 deg backward from +x side face
       phiMinRad: phiMinFromCalib(SERVO_CALIBRATIONS[LEG_ID.RB].phi), // -44 deg
       phiMaxRad: phiMaxFromCalib(SERVO_CALIBRATIONS[LEG_ID.RB].phi), // +44 deg
       calib: SERVO_CALIBRATIONS[LEG_ID.RB],
@@ -154,6 +169,7 @@ export function buildLegConfigs(hipOffsetX = DEFAULT_CHASSIS.hipOffsetX, hipOffs
       isFront: false,
       s: -1,
       p: -1,
+      gamma0Rad: -mountAngleRad, // -45 deg backward from -x side face
       phiMinRad: phiMinFromCalib(SERVO_CALIBRATIONS[LEG_ID.LB].phi), // -44 deg
       phiMaxRad: phiMaxFromCalib(SERVO_CALIBRATIONS[LEG_ID.LB].phi), // +44 deg
       calib: SERVO_CALIBRATIONS[LEG_ID.LB],
@@ -276,38 +292,64 @@ export function forwardKinematicsLeg(phi, alpha, beta, params = KINEMATICS_CONST
 }
 
 //=============================================================================
-// Section 2.2: Coordinate Transform S_i <-> Body Frame K — eq. (2.3)-(2.5)
+// Section 2.2: Coordinate Transform S_i <-> Body Frame K — 45° X-Mounting
+// gamma_i(phi) = gamma_{0,i} + phi, where gamma_{0,i} = p_i * pi/4 (±45° from side face)
 //=============================================================================
 export function legToBody(legCfg, legPt) {
-  // x_к = x_Hi + s_i * z_н,  y_к = y_н,  z_к = z_Hi + x_н
+  const cg = Math.cos(legCfg.gamma0Rad);
+  const sg = Math.sin(legCfg.gamma0Rad);
+  // Outward lateral offset sx = z_н * cos(gamma0) - x_н * sin(gamma0)
+  // Forward offset dz = z_н * sin(gamma0) + x_н * cos(gamma0)
   return {
-    x: legCfg.hipX + legCfg.s * legPt.z,
+    x: legCfg.hipX + legCfg.s * (legPt.z * cg - legPt.x * sg),
     y: legPt.y,
-    z: legCfg.hipZ + legPt.x,
+    z: legCfg.hipZ + (legPt.z * sg + legPt.x * cg),
   };
 }
 
 export function bodyToLeg(legCfg, bodyPt) {
-  // x_н = z_к - z_Hi,  y_н = y_к,  z_н = s_i * (x_к - x_Hi)
+  const dx = bodyPt.x - legCfg.hipX;
+  const dz = bodyPt.z - legCfg.hipZ;
+  const sx = legCfg.s * dx;
+  const cg = Math.cos(legCfg.gamma0Rad);
+  const sg = Math.sin(legCfg.gamma0Rad);
   return {
-    x: bodyPt.z - legCfg.hipZ,
-    y: bodyPt.y,
-    z: legCfg.s * (bodyPt.x - legCfg.hipX),
+    x: dz * cg - sx * sg,
+    y: bodyPt.y ?? 0,
+    z: dz * sg + sx * cg,
   };
 }
 
 export function getNeutralFootBody(legCfg, phi0, R = KINEMATICS_CONSTANTS.HOME_R) {
+  const gamma = legCfg.gamma0Rad + phi0;
   return {
-    x: legCfg.hipX + legCfg.s * R * Math.cos(phi0),
-    z: legCfg.hipZ + R * Math.sin(phi0),
+    x: legCfg.hipX + legCfg.s * R * Math.cos(gamma),
+    z: legCfg.hipZ + R * Math.sin(gamma),
   };
 }
 
 export function getTangentVector(legCfg, phi) {
+  const gamma = legCfg.gamma0Rad + phi;
   return {
-    x: -legCfg.s * Math.sin(phi),
-    z: Math.cos(phi),
+    x: -legCfg.s * Math.sin(gamma),
+    z: Math.cos(gamma),
   };
+}
+
+export function footPointInWorkspace(legCfg, fx, fz, centerPhi0, comMargin = 0, maxDeltaPhi = GAIT_LIMITS.MAX_DELTA_PHI_RAD) {
+  const lp = bodyToLeg(legCfg, { x: fx, y: 0, z: fz });
+  const r = Math.hypot(lp.x, lp.z);
+  if (r < KINEMATICS_CONSTANTS.R_MIN + comMargin || r > KINEMATICS_CONSTANTS.R_MAX - comMargin) {
+    return false;
+  }
+  const phi = Math.atan2(lp.x, lp.z);
+  if (phi < legCfg.phiMinRad || phi > legCfg.phiMaxRad) {
+    return false;
+  }
+  if (Math.abs(phi - centerPhi0) > maxDeltaPhi) {
+    return false;
+  }
+  return true;
 }
 
 //=============================================================================
@@ -467,11 +509,11 @@ export function solveLegSteerAndSweep(legCfg, wx, wz, currPhi0, stanceTimeS, opt
   if (enableSteering) {
     const nx = wx / speedNorm;
     const nz = wz / speedNorm;
-    const sigma = nz >= 0.0 ? 1.0 : -1.0;
 
-    // eq. (5.3)
-    psi1 = Math.atan2(-legCfg.s * sigma * nx, sigma * nz);
-    psi2 = psi1 >= 0.0 ? psi1 - K_PI : psi1 + K_PI;
+    // Collinearity of tangent tau(phi) = (-s_i * sin(gamma0 + phi), cos(gamma0 + phi)) with (nx, nz)
+    const gammaTarget = Math.atan2(-legCfg.s * nx, nz);
+    psi1 = wrapPi(gammaTarget - legCfg.gamma0Rad);
+    psi2 = wrapPi(psi1 + K_PI);
 
     const lo = clamp(legCfg.phiMinRad + sweepMargin, -maxSteerPhi, maxSteerPhi);
     const hi = clamp(legCfg.phiMaxRad - sweepMargin, -maxSteerPhi, maxSteerPhi);
@@ -482,8 +524,8 @@ export function solveLegSteerAndSweep(legCfg, wx, wz, currPhi0, stanceTimeS, opt
     const t1 = getTangentVector(legCfg, c1);
     const t2 = getTangentVector(legCfg, c2);
 
-    const splayBonus1 = (enableSplay && (c1 * legCfg.p > 0.0)) ? 0.05 : 0.0;
-    const splayBonus2 = (enableSplay && (c2 * legCfg.p > 0.0)) ? 0.05 : 0.0;
+    const splayBonus1 = (enableSplay && (c1 * legCfg.p > 0.0)) ? 0.02 : 0.0;
+    const splayBonus2 = (enableSplay && (c2 * legCfg.p > 0.0)) ? 0.02 : 0.0;
 
     // eq. (5.4)
     const score1 = Math.abs(nx * t1.x + nz * t1.z) - 0.08 * Math.abs(c1 - currPhi0) + splayBonus1;
