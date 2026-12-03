@@ -176,10 +176,10 @@
         <button id="btn-run-goto" class="primary" style="width:100%;">Запустить GOTO_DELTA</button>
       </section>
 
-      <!-- 5. Chassis Geometry -->
+      <!-- 5. Chassis Geometry & Steer Limit -->
       <section class="card">
         <div class="card-title">
-          <span>5. Габариты рамы (узлы H<sub>i</sub>)</span>
+          <span>5. Габариты рамы & Лимит доворота φ₀</span>
         </div>
         <div class="control-row">
           <div class="label-line"><span>Полуширина |x<sub>Hi</sub>|</span><span id="val-hipx" class="val-readout">42 мм</span></div>
@@ -188,6 +188,10 @@
         <div class="control-row">
           <div class="label-line"><span>Полудлина |z<sub>Hi</sub>|</span><span id="val-hipz" class="val-readout">65 мм</span></div>
           <input type="range" id="sl-hipz" min="0" max="110" step="1" value="65" />
+        </div>
+        <div class="control-row">
+          <div class="label-line"><span>Макс. доворот φ<sub>пов,max</sub> (config: 22.9°)</span><span id="val-maxsteer" class="val-readout">22.9°</span></div>
+          <input type="range" id="sl-maxsteer" min="5" max="85" step="0.5" value="22.9" />
         </div>
         <label class="toggle-item" style="margin-top:4px;">
           <input type="checkbox" id="chk-fw-zero-hip" />
@@ -210,7 +214,9 @@
         </div>
 
         <div class="vis-toolbar">
-          <button class="mini active-tab" data-vis="showWorkspaceSectors">Сектора Dᵢ</button>
+          <button class="mini active-tab" data-vis="showWorkspaceSectors" title="Точный срез 3D области достижимости полом + 4-дуговый вертикальный контур">Истинная зона (ПК)</button>
+          <button class="mini" data-vis="show3DWorkspaceCage" title="Полный 3D объём достижимости концов ног из лимитов сервоприводов">3D-объём ног</button>
+          <button class="mini active-tab" data-vis="showGhostOdom" title="Фиолетовый контур — куда контроллер ДУМАЕТ, что идёт по одометрии">Ожидание MCU</button>
           <button class="mini active-tab" data-vis="showVelocityVectors">Векторы vᵢ</button>
           <button class="mini active-tab" data-vis="showSupportPolygon">Опора & ЦМ</button>
           <button class="mini active-tab" data-vis="showICM">МЦС C</button>
@@ -359,13 +365,14 @@
       <!-- Global Odometry & ICM -->
       <section class="card">
         <div class="card-title">
-          <span>Мировая одометрия & МЦС</span>
-          <span class="eq-tag">(4.4)</span>
+          <span>Реальное движение от ног vs Ожидание MCU</span>
         </div>
         <div class="kv-grid">
-          <span>Полюс корпуса K (X, Z):</span><span id="val-odom-xz" class="kv-val">0.0, 0.0 мм</span>
-          <span>Курс корпуса Ψ:</span><span id="val-odom-psi" class="kv-val">0.0°</span>
-          <span>Факт. скорость u<sub>эфф</sub>:</span><span id="val-eff-twist" class="kv-val">0, 0 мм/с, 0.00</span>
+          <span>Истинный полюс K (от ног):</span><span id="val-odom-xz" class="kv-val">0.0, 0.0 мм</span>
+          <span>Одометрия MCU (ожидание):</span><span id="val-exp-xz" class="kv-val" style="color:#c084fc;">0.0, 0.0 мм</span>
+          <span>Истинный курс Ψ / наклон:</span><span id="val-odom-psi" class="kv-val">0.0° (γ=0° ϑ=0°)</span>
+          <span>Реальная скор. (толчок ног):</span><span id="val-real-twist" class="kv-val" style="color:#38bdf8;">0, 0 мм/с, 0.00</span>
+          <span>Ожидаемая скор. u<sub>эфф</sub> MCU:</span><span id="val-eff-twist" class="kv-val" style="color:#c084fc;">0, 0 мм/с, 0.00</span>
           <span>МЦС C в системе корпуса:</span><span id="val-icm-body" class="kv-val">∞ (поступат.)</span>
           <span>Запас ЦМ до края опоры:</span><span id="val-com-margin" class="kv-val">+0.0 мм</span>
         </div>
