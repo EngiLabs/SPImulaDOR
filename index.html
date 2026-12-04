@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SPImulaDOR — Честный кинематический симулятор квадропода SPIDOR</title>
-  <link rel="stylesheet" href="./styles.css" />
+  <title>SPImulaDOR</title>
+  <link rel="stylesheet" href="./styles.css?v=3" />
   <script type="importmap">
     {
       "imports": {
@@ -20,43 +20,39 @@
     <header id="top-bar">
       <div class="brand">
         <span class="brand-title">SPImulaDOR</span>
-        <span class="brand-sub">Аналитический 3D-симулятор кинематики SPIDOR (L₀=25, L₁=70, L₂=70 мм · 50 Гц тик)</span>
+        <span class="brand-sub">50 Гц · WASD/QE · Space — стоп</span>
       </div>
 
       <div class="status-badges">
         <span id="badge-mode" class="badge">MODE: IDLE</span>
         <span id="badge-lambda" class="badge active">λ = 1.000</span>
         <span id="badge-slip" class="badge active">Slip max: 0.00 мм</span>
-        <span id="badge-com" class="badge active">ЦМ: Устойчив</span>
+        <span id="badge-com" class="badge active">ЦМ: ОК</span>
         <span id="badge-time" class="badge">t = 0.00 с</span>
       </div>
 
       <div class="playback-controls">
-        <button id="btn-play-pause" class="primary">⏸ Пауза</button>
-        <button id="btn-step-tick" title="Один дискретный тик контроллера (20 мс / 50 Гц)">⏭ +20 мс</button>
-        <select id="sel-sim-speed" title="Скорость времени симуляции">
-          <option value="0.25">0.25× (Slow-Mo)</option>
-          <option value="0.5">0.5×</option>
-          <option value="1" selected>1.0× (Реал. время)</option>
-          <option value="2">2.0×</option>
+        <button id="btn-play-pause" class="primary">Пауза</button>
+        <button id="btn-step-tick" title="Один тик контроллера (20 мс / 50 Гц)">+20 мс</button>
+        <select id="sel-sim-speed" title="Скорость симуляции">
+          <option value="0.25">0.25x</option>
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1.0x</option>
+          <option value="2">2.0x</option>
         </select>
-        <button id="btn-stop-graceful">Плавный Стоп</button>
-        <button id="btn-reset-world" class="danger">↺ Сброс / Home</button>
+        <button id="btn-stop-graceful">Стоп</button>
+        <button id="btn-reset-world" class="danger">Сброс</button>
       </div>
     </header>
 
     <!-- LEFT CONTROL PANEL -->
     <aside id="left-panel" class="side-panel">
-      <!-- 1. Velocity Vector Control (SET_TWIST) -->
       <section class="card">
-        <div class="card-title">
-          <span>1. Вектор скорости корпуса u</span>
-          <span class="eq-tag">ф-ла (4.3)</span>
-        </div>
+        <div class="card-title"><span>Скорость корпуса</span></div>
 
         <div class="control-row">
           <div class="label-line">
-            <span>Боковая V<sub>K,x</sub> (+вправо)</span>
+            <span>Боковая V<sub>K,x</sub></span>
             <span id="val-vx" class="val-readout">0 мм/с</span>
           </div>
           <input type="range" id="sl-vx" min="-120" max="120" step="1" value="0" />
@@ -64,7 +60,7 @@
 
         <div class="control-row">
           <div class="label-line">
-            <span>Продольная V<sub>K,z</sub> (+вперёд)</span>
+            <span>Продольная V<sub>K,z</sub></span>
             <span id="val-vz" class="val-readout">0 мм/с</span>
           </div>
           <input type="range" id="sl-vz" min="-120" max="120" step="1" value="0" />
@@ -72,40 +68,36 @@
 
         <div class="control-row">
           <div class="label-line">
-            <span>Угловая ω (+CCW / влево)</span>
+            <span>Угловая ω</span>
             <span id="val-omega" class="val-readout">0.00 рад/с</span>
           </div>
           <input type="range" id="sl-omega" min="-1.20" max="1.20" step="0.02" value="0" />
         </div>
 
-        <div class="btn-row" style="margin-top: 6px;">
-          <button class="mini" data-quick-twist="0,80,0">⬆ Вперёд</button>
-          <button class="mini" data-quick-twist="0,-80,0">⬇ Назад</button>
-          <button class="mini" data-quick-twist="-70,0,0">⬅ Краб влево</button>
-          <button class="mini" data-quick-twist="70,0,0">➡ Краб вправо</button>
-          <button class="mini" data-quick-twist="55,55,0">↗ Диагональ 45°</button>
-          <button class="mini" data-quick-twist="0,0,0.75">↺ Разворот CCW</button>
-          <button class="mini" data-quick-twist="0,65,0.45">↶ Дуга (МЦС)</button>
-          <button class="mini danger" data-quick-twist="0,0,0">Стоп (0)</button>
+        <div class="btn-grid-4" style="margin-top: 6px;">
+          <button class="mini" data-quick-twist="0,80,0">Вперёд</button>
+          <button class="mini" data-quick-twist="0,-80,0">Назад</button>
+          <button class="mini" data-quick-twist="-70,0,0">Влево</button>
+          <button class="mini" data-quick-twist="70,0,0">Вправо</button>
+          <button class="mini" data-quick-twist="55,55,0">Диаг. 45°</button>
+          <button class="mini" data-quick-twist="0,0,0.75">Разворот</button>
+          <button class="mini" data-quick-twist="0,65,0.45">Дуга</button>
+          <button class="mini danger" data-quick-twist="0,0,0">Ноль</button>
         </div>
       </section>
 
-      <!-- 2. Gait Presets & Parameters -->
       <section class="card">
-        <div class="card-title">
-          <span>2. Паттерны походок (Gait)</span>
-          <span class="eq-tag">ф-лы (5.6)–(5.11)</span>
-        </div>
+        <div class="card-title"><span>Походка</span></div>
 
-        <div class="btn-row" style="margin-bottom: 8px;">
-          <button class="gait-btn active-tab" data-gait="walk">WALK (r=0.25)</button>
-          <button class="gait-btn" data-gait="trot">TROT (r=0.50)</button>
-          <button class="gait-btn" data-gait="creep">CREEP (r=0.25)</button>
+        <div class="btn-row" style="margin-bottom: 7px;">
+          <button class="gait-btn active-tab" data-gait="walk">WALK</button>
+          <button class="gait-btn" data-gait="trot">TROT</button>
+          <button class="gait-btn" data-gait="creep">CREEP</button>
         </div>
 
         <div class="control-row">
           <div class="label-line">
-            <span>Период цикла T<sub>ц</sub></span>
+            <span>Период T<sub>ц</sub></span>
             <span id="val-cycle" class="val-readout">1800 мс</span>
           </div>
           <input type="range" id="sl-cycle" min="400" max="3500" step="50" value="1800" />
@@ -113,7 +105,7 @@
 
         <div class="control-row">
           <div class="label-line">
-            <span>Высота переноса H<sub>под</sub></span>
+            <span>Подъём H<sub>под</sub></span>
             <span id="val-lift" class="val-readout">30 мм</span>
           </div>
           <input type="range" id="sl-lift" min="5" max="60" step="1" value="30" />
@@ -128,28 +120,27 @@
         </div>
       </section>
 
-      <!-- 3. 6-DOF Body Pose & Static Pose Presets -->
       <section class="card">
         <div class="card-title">
-          <span>3. 6-DOF Поза корпуса & Пресеты</span>
-          <button id="btn-zero-pose" class="mini">Обнулить 6-DOF</button>
+          <span>Поза 6-DOF</span>
+          <button id="btn-zero-pose" class="mini">Сброс</button>
         </div>
 
         <div class="control-row">
-          <div class="label-line"><span>Смещение Δx / Δy / Δz</span><span id="val-dxyz" class="val-readout">0 / 0 / 0 мм</span></div>
+          <div class="label-line"><span>Δx / Δy / Δz</span><span id="val-dxyz" class="val-readout">0 / 0 / 0 мм</span></div>
           <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:4px;">
-            <input type="range" id="sl-dx" min="-25" max="25" step="1" value="0" title="Δx (мм)" />
-            <input type="range" id="sl-dy" min="-30" max="30" step="1" value="0" title="Δy (мм)" />
-            <input type="range" id="sl-dz" min="-25" max="25" step="1" value="0" title="Δz (мм)" />
+            <input type="range" id="sl-dx" min="-25" max="25" step="1" value="0" />
+            <input type="range" id="sl-dy" min="-30" max="30" step="1" value="0" />
+            <input type="range" id="sl-dz" min="-25" max="25" step="1" value="0" />
           </div>
         </div>
 
         <div class="control-row">
-          <div class="label-line"><span>Крен γ / Тангаж ϑ / Рыскание ψ<sub>к</sub></span><span id="val-rpy" class="val-readout">0° / 0° / 0°</span></div>
+          <div class="label-line"><span>Крен / Тангаж / Рыскание</span><span id="val-rpy" class="val-readout">0° / 0° / 0°</span></div>
           <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:4px;">
-            <input type="range" id="sl-roll" min="-20" max="20" step="0.5" value="0" title="Крен γ (град)" />
-            <input type="range" id="sl-pitch" min="-20" max="20" step="0.5" value="0" title="Тангаж ϑ (град)" />
-            <input type="range" id="sl-yaw" min="-20" max="20" step="0.5" value="0" title="Рыскание ψ_к (град)" />
+            <input type="range" id="sl-roll" min="-20" max="20" step="0.5" value="0" />
+            <input type="range" id="sl-pitch" min="-20" max="20" step="0.5" value="0" />
+            <input type="range" id="sl-yaw" min="-20" max="20" step="0.5" value="0" />
           </div>
         </div>
 
@@ -162,25 +153,18 @@
         </div>
       </section>
 
-      <!-- 4. GOTO_DELTA P-Controller -->
-      <section class="card">
-        <div class="card-title">
-          <span>4. Выход в точку (GOTO_DELTA)</span>
-          <span class="eq-tag">П-регулятор</span>
-        </div>
+      <details class="card">
+        <summary>Выход в точку (GOTO_DELTA)</summary>
         <div class="num-inputs">
           <label>Δx (мм)<input type="number" id="in-goto-dx" value="150" step="10" /></label>
           <label>Δz (мм)<input type="number" id="in-goto-dz" value="250" step="10" /></label>
           <label>Δψ (град)<input type="number" id="in-goto-dpsi" value="45" step="5" /></label>
         </div>
-        <button id="btn-run-goto" class="primary" style="width:100%;">Запустить GOTO_DELTA</button>
-      </section>
+        <button id="btn-run-goto" class="primary" style="width:100%;">Запустить</button>
+      </details>
 
-      <!-- 5. Chassis Geometry & Steer Limit -->
-      <section class="card">
-        <div class="card-title">
-          <span>5. Габариты рамы & Лимит доворота φ₀</span>
-        </div>
+      <details class="card">
+        <summary>Геометрия рамы и лимит φ₀</summary>
         <div class="control-row">
           <div class="label-line"><span>Полуширина |x<sub>Hi</sub>|</span><span id="val-hipx" class="val-readout">42 мм</span></div>
           <input type="range" id="sl-hipx" min="0" max="90" step="1" value="42" />
@@ -190,18 +174,18 @@
           <input type="range" id="sl-hipz" min="0" max="110" step="1" value="65" />
         </div>
         <div class="control-row">
-          <div class="label-line"><span>Монтажный угол γ₀ (от бок. грани)</span><span id="val-mount" class="val-readout">45°</span></div>
+          <div class="label-line"><span>Монтажный угол γ₀</span><span id="val-mount" class="val-readout">45°</span></div>
           <input type="range" id="sl-mount" min="0" max="60" step="1" value="45" />
         </div>
         <div class="control-row">
-          <div class="label-line"><span>Макс. доворот φ<sub>пов,max</sub> (config: 22.9°)</span><span id="val-maxsteer" class="val-readout">22.9°</span></div>
+          <div class="label-line"><span>Макс. доворот φ<sub>пов,max</sub></span><span id="val-maxsteer" class="val-readout">22.9°</span></div>
           <input type="range" id="sl-maxsteer" min="5" max="45" step="0.5" value="22.9" />
         </div>
         <label class="toggle-item" style="margin-top:4px;">
           <input type="checkbox" id="chk-fw-zero-hip" />
-          <span>Считать скорости в <code>config.h</code> с <code>HIP_OFFSET = 0</code> (покажет паразитное скольжение при развороте!)</span>
+          <span>Считать скорости с HIP_OFFSET = 0</span>
         </label>
-      </section>
+      </details>
     </aside>
 
     <!-- CENTER 3D VIEWPORT -->
@@ -210,47 +194,43 @@
 
       <div class="viewport-overlay-top">
         <div class="cam-toolbar">
-          <button class="mini" data-cam="iso">3D Изометрия</button>
-          <button class="mini" data-cam="top">Сверху (XZ)</button>
-          <button class="mini" data-cam="side">Сбоку (ZY)</button>
-          <button class="mini" data-cam="front">Спереди (XY)</button>
-          <button id="btn-toggle-follow" class="mini active-tab">🎯 Следить за роботом</button>
+          <button class="mini" data-cam="iso">Изометрия</button>
+          <button class="mini" data-cam="top">Сверху</button>
+          <button class="mini" data-cam="side">Сбоку</button>
+          <button class="mini" data-cam="front">Спереди</button>
+          <button id="btn-toggle-follow" class="mini active-tab">Следить</button>
         </div>
 
         <div class="vis-toolbar">
-          <button class="mini active-tab" data-vis="showWorkspaceSectors" title="Точный срез 3D области достижимости полом + 4-дуговый вертикальный контур">Истинная зона (ПК)</button>
-          <button class="mini" data-vis="show3DWorkspaceCage" title="Полный 3D объём достижимости концов ног из лимитов сервоприводов">3D-объём ног</button>
-          <button class="mini active-tab" data-vis="showGhostOdom" title="Фиолетовый контур — куда контроллер ДУМАЕТ, что идёт по одометрии">Ожидание MCU</button>
-          <button class="mini active-tab" data-vis="showVelocityVectors">Векторы vᵢ</button>
-          <button class="mini active-tab" data-vis="showSupportPolygon">Опора & ЦМ</button>
-          <button class="mini active-tab" data-vis="showICM">МЦС C</button>
+          <button class="mini active-tab" data-vis="showWorkspaceSectors">Зона ПК</button>
+          <button class="mini" data-vis="show3DWorkspaceCage">3D-объём</button>
+          <button class="mini active-tab" data-vis="showGhostOdom">Ожидание MCU</button>
+          <button class="mini active-tab" data-vis="showVelocityVectors">Векторы</button>
+          <button class="mini active-tab" data-vis="showSupportPolygon">Опора</button>
+          <button class="mini active-tab" data-vis="showICM">МЦС</button>
           <button class="mini active-tab" data-vis="showTrails">Следы</button>
         </div>
       </div>
-
-      <div class="hud-hint">
-        ЛКМ — вращение · ПКМ — панорама · Колесо — зум · WASD / Q E — ручное управление скоростью · Space — Стоп
-      </div>
     </main>
 
-    <!-- BOTTOM DOCK: PHASE DIAGRAM & WAVEFORMS -->
+    <!-- BOTTOM DOCK -->
     <section id="bottom-dock">
       <div class="dock-box">
         <div class="dock-header">
-          <span>Диаграмма фаз Φᵢ (Перенос / Полка / Опора)</span>
+          <span>Фазы Φᵢ</span>
         </div>
         <canvas id="phase-canvas" class="chart-canvas"></canvas>
       </div>
 
       <div class="dock-box">
         <div class="dock-header">
-          <span>Осциллограф в реальном времени</span>
+          <span>График</span>
           <div class="chart-tabs">
             <button class="mini active-tab" data-metric="phiDeg">φ (°)</button>
             <button class="mini" data-metric="alphaDeg">α (°)</button>
             <button class="mini" data-metric="betaDeg">β (°)</button>
-            <button class="mini" data-metric="liftMm">Подъём y (мм)</button>
-            <button class="mini" data-metric="slipMm">Скольжение (мм)</button>
+            <button class="mini" data-metric="liftMm">y (мм)</button>
+            <button class="mini" data-metric="slipMm">Slip (мм)</button>
             <button class="mini" data-metric="detJ">|det J|</button>
           </div>
         </div>
@@ -258,132 +238,123 @@
       </div>
     </section>
 
-    <!-- RIGHT PANEL: ABLATIONS, THEOREM 1 LAB & EXACT TELEMETRY -->
+    <!-- RIGHT PANEL -->
     <aside id="right-panel" class="side-panel">
-      <!-- Ablation Toggles: Turn individual paper formulas ON/OFF! -->
-      <section class="card">
-        <div class="card-title">
-          <span>Лаборатория формул статьи (Ablation)</span>
-        </div>
-        <div class="toggle-list">
-          <label class="toggle-item">
-            <input type="checkbox" data-ablation="chordCompensation" checked />
-            <span><b>Гибридная голономная компенсация</b> <code>(x_i, z_i) → (φ_i, R_i)</code> <span class="eq-tag">(5.8)–(5.9)</span> — выпрямление хорды и добор радиуса без скольжения!</span>
-          </label>
-          <label class="toggle-item">
-            <input type="checkbox" data-ablation="trapezoidSwing" checked />
-            <span><b>3-фазная трапеция</b> <code>L(u), h_φ(u)</code> <span class="eq-tag">(5.6)</span> (иначе старый профиль <code>sin²(πu)</code>)</span>
-          </label>
-          <label class="toggle-item">
-            <input type="checkbox" data-ablation="adaptiveSteering" checked />
-            <span><b>Адаптивный доворот</b> базового угла <code>φ₀,ᵢ</code> в воздухе <span class="eq-tag">(5.4)</span></span>
-          </label>
-          <label class="toggle-item">
-            <input type="checkbox" data-ablation="splayPreference" checked />
-            <span><b>Разведение ног</b> наружу <code>η = 0.05</code> <span class="eq-tag">(5.4)</span></span>
-          </label>
-          <label class="toggle-item">
-            <input type="checkbox" data-ablation="continuousStanceInteg" checked />
-            <span><b>Интегрирование опоры</b> <code>−v_τ Δt / R_ст</code> <span class="eq-tag">(5.8)</span> (иначе линейная развёртка по фазе)</span>
-          </label>
-          <label class="toggle-item">
-            <input type="checkbox" data-ablation="workspaceScaling" checked />
-            <span><b>Единое масштабирование</b> рабочей зоны <code>λ ∈ [0,1]</code> <span class="eq-tag">(5.10)</span></span>
-          </label>
-          <label class="toggle-item">
-            <input type="checkbox" data-ablation="comShiftEnabled" checked />
-            <span><b>Смещение ЦМ</b> внутрь треугольника опоры <code>cᵢ(t)</code> <span class="eq-tag">(5.11)</span></span>
-          </label>
-          <label class="toggle-item">
-            <input type="checkbox" data-ablation="velocitySmoothing" checked />
-            <span><b>Плавный разгон/торможение</b> (300 мм/с², 3 рад/с²)</span>
-          </label>
-          <label class="toggle-item">
-            <input type="checkbox" data-ablation="hardwareServoClamp" checked />
-            <span><b>Аппаратные упоры ШИМ</b> <code>[45°..135°]</code>, дискретность 1 мкс и асимметрия ПЛ <code>[−51°..+37°]</code> <span class="eq-tag">(3.8)</span></span>
-          </label>
-        </div>
-      </section>
+      <div class="panel-tabs">
+        <button class="panel-tab-btn active" data-right-tab="tab-telemetry">Телеметрия</button>
+        <button class="panel-tab-btn" data-right-tab="tab-model">Модель и тесты</button>
+      </div>
 
-      <!-- Theorem 1 & Proposition 2 Demo -->
-      <section class="card">
-        <div class="card-title">
-          <span>Теорема 1 & МНК-проекция</span>
-          <span class="eq-tag">(4.2), (4.6)</span>
-        </div>
-        <p style="font-size:11px; color:var(--text-muted); margin-bottom:6px; line-height:1.35;">
-          Подайте несогласованные векторы скоростей стоп (нарушив инвариант твёрдого тела), чтобы увидеть расчёт МНК-скорости <b>u*</b> и красные векторы вынужденного проскальзывания!
-        </p>
-        <div class="btn-row">
-          <button id="btn-demo-splay-clash" class="mini danger">⚡ Враспор (боковые в стороны)</button>
-          <button id="btn-demo-skew-clash" class="mini danger">⚡ Перекос 4 векторов</button>
-        </div>
-        <div id="lsq-report" class="kv-grid" style="margin-top:7px;">
-          <span>Невязка скольжения RMS:</span><span id="val-lsq-rms" class="kv-val">0.00 мм/с</span>
-          <span>МНК-вектор u*:</span><span id="val-lsq-u" class="kv-val">(0, 0, 0.00)</span>
-        </div>
-      </section>
+      <!-- TAB 1: TELEMETRY -->
+      <div id="tab-telemetry" class="tab-pane active">
+        <section class="card">
+          <div class="card-title"><span>Корпус (ноги vs MCU)</span></div>
+          <div class="kv-grid">
+            <span>Полюс K (ноги):</span><span id="val-odom-xz" class="kv-val">0.0, 0.0 мм</span>
+            <span>Ожидание MCU:</span><span id="val-exp-xz" class="kv-val">0.0, 0.0 мм</span>
+            <span>Курс Ψ / наклон:</span><span id="val-odom-psi" class="kv-val">0.0° (γ=0° ϑ=0°)</span>
+            <span>Скорость (ноги):</span><span id="val-real-twist" class="kv-val">0, 0 мм/с, 0.00</span>
+            <span>Скорость u<sub>эфф</sub> MCU:</span><span id="val-eff-twist" class="kv-val">0, 0 мм/с, 0.00</span>
+            <span>МЦС C:</span><span id="val-icm-body" class="kv-val">∞</span>
+            <span>Запас ЦМ:</span><span id="val-com-margin" class="kv-val">+0.0 мм</span>
+          </div>
+        </section>
 
-      <!-- Per-Leg Exact Joint & IK/FK Readout -->
-      <section class="card">
-        <div class="card-title">
-          <span>Состояние конечностей (ИК → ШИМ → ПК)</span>
-        </div>
-        <table class="leg-table">
-          <thead>
-            <tr>
-              <th>Нога</th>
-              <th>Фаза</th>
-              <th>φ₀°</th>
-              <th>φ°</th>
-              <th>α°</th>
-              <th>β°</th>
-              <th>Slip</th>
-            </tr>
-          </thead>
-          <tbody id="leg-tbody"></tbody>
-        </table>
-      </section>
+        <section class="card">
+          <div class="card-title"><span>Суставы (ИК → ШИМ → ПК)</span></div>
+          <table class="leg-table">
+            <thead>
+              <tr>
+                <th>Нога</th>
+                <th>Фаза</th>
+                <th>φ₀°</th>
+                <th>φ°</th>
+                <th>α°</th>
+                <th>β°</th>
+                <th>Slip</th>
+              </tr>
+            </thead>
+            <tbody id="leg-tbody"></tbody>
+          </table>
+        </section>
 
-      <!-- PWM Microseconds & Jacobian Determinants -->
-      <section class="card">
-        <div class="card-title">
-          <span>Импульсы ШИМ (мкс) & Якобиан |det J|</span>
-          <span class="eq-tag">(3.12)</span>
-        </div>
-        <table class="leg-table">
-          <thead>
-            <tr>
-              <th>Нога</th>
-              <th>τ_φ</th>
-              <th>τ_α</th>
-              <th>τ_β</th>
-              <th>R (мм)</th>
-              <th>|det J|</th>
-            </tr>
-          </thead>
-          <tbody id="pwm-tbody"></tbody>
-        </table>
-      </section>
+        <section class="card">
+          <div class="card-title"><span>ШИМ (мкс) и |det J|</span></div>
+          <table class="leg-table">
+            <thead>
+              <tr>
+                <th>Нога</th>
+                <th>τ_φ</th>
+                <th>τ_α</th>
+                <th>τ_β</th>
+                <th>R (мм)</th>
+                <th>|det J|</th>
+              </tr>
+            </thead>
+            <tbody id="pwm-tbody"></tbody>
+          </table>
+        </section>
+      </div>
 
-      <!-- Global Odometry & ICM -->
-      <section class="card">
-        <div class="card-title">
-          <span>Реальное движение от ног vs Ожидание MCU</span>
-        </div>
-        <div class="kv-grid">
-          <span>Истинный полюс K (от ног):</span><span id="val-odom-xz" class="kv-val">0.0, 0.0 мм</span>
-          <span>Одометрия MCU (ожидание):</span><span id="val-exp-xz" class="kv-val" style="color:#c084fc;">0.0, 0.0 мм</span>
-          <span>Истинный курс Ψ / наклон:</span><span id="val-odom-psi" class="kv-val">0.0° (γ=0° ϑ=0°)</span>
-          <span>Реальная скор. (толчок ног):</span><span id="val-real-twist" class="kv-val" style="color:#38bdf8;">0, 0 мм/с, 0.00</span>
-          <span>Ожидаемая скор. u<sub>эфф</sub> MCU:</span><span id="val-eff-twist" class="kv-val" style="color:#c084fc;">0, 0 мм/с, 0.00</span>
-          <span>МЦС C в системе корпуса:</span><span id="val-icm-body" class="kv-val">∞ (поступат.)</span>
-          <span>Запас ЦМ до края опоры:</span><span id="val-com-margin" class="kv-val">+0.0 мм</span>
-        </div>
-      </section>
+      <!-- TAB 2: MODEL ABLATIONS & THEOREM 1 TESTS -->
+      <div id="tab-model" class="tab-pane">
+        <section class="card">
+          <div class="card-title"><span>Компоненты модели</span></div>
+          <div class="toggle-list">
+            <label class="toggle-item">
+              <input type="checkbox" data-ablation="chordCompensation" checked />
+              <span>Гибридная 2D-компенсация (x, z) → (φ, R)</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" data-ablation="trapezoidSwing" checked />
+              <span>3-фазная трапеция переноса</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" data-ablation="adaptiveSteering" checked />
+              <span>Адаптивный доворот φ₀,ᵢ в воздухе</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" data-ablation="splayPreference" checked />
+              <span>Разведение передних/задних ног (η)</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" data-ablation="continuousStanceInteg" checked />
+              <span>Интегрирование опоры по тикам</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" data-ablation="workspaceScaling" checked />
+              <span>Масштабирование шага λ</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" data-ablation="comShiftEnabled" checked />
+              <span>Сдвиг ЦМ в треугольник опоры</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" data-ablation="velocitySmoothing" checked />
+              <span>Ограничение ускорений</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" data-ablation="hardwareServoClamp" checked />
+              <span>Упоры ШИМ [45°..135°] и 1 мкс</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-title"><span>Тест несовместных векторов</span></div>
+          <div class="btn-row" style="margin-bottom:7px;">
+            <button id="btn-demo-splay-clash" class="mini danger">Враспор</button>
+            <button id="btn-demo-skew-clash" class="mini danger">Перекос 4 ног</button>
+          </div>
+          <div id="lsq-report" class="kv-grid">
+            <span>Невязка RMS:</span><span id="val-lsq-rms" class="kv-val">0.00 мм/с</span>
+            <span>МНК-вектор u*:</span><span id="val-lsq-u" class="kv-val">(0, 0, 0.00)</span>
+          </div>
+        </section>
+      </div>
     </aside>
   </div>
 
-  <script type="module" src="./src/main.js"></script>
+  <script type="module" src="./src/main.js?v=3"></script>
 </body>
 </html>

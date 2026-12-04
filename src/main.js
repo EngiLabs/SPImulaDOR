@@ -219,12 +219,12 @@ chkFwZeroHip.addEventListener('change', updateChassisFromUI);
 const btnPlayPause = document.getElementById('btn-play-pause');
 btnPlayPause.addEventListener('click', () => {
   isPlaying = !isPlaying;
-  btnPlayPause.textContent = isPlaying ? '⏸ Пауза' : '▶ Пуск';
+  btnPlayPause.textContent = isPlaying ? 'Пауза' : 'Пуск';
 });
 
 document.getElementById('btn-step-tick').addEventListener('click', () => {
   isPlaying = false;
-  btnPlayPause.textContent = '▶ Пуск';
+  btnPlayPause.textContent = 'Пуск';
   engine.stepTick(GAIT_LIMITS.SUBOPERATION_TICK_S);
   scene3d.syncWithEngine();
   updateTelemetryDOM();
@@ -274,6 +274,17 @@ document.querySelectorAll('[data-vis]').forEach((btn) => {
     const key = btn.dataset.vis;
     scene3d[key] = !scene3d[key];
     btn.classList.toggle('active-tab', scene3d[key]);
+  });
+});
+
+// --- Bind Right-Panel Tabs ---
+document.querySelectorAll('[data-right-tab]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('[data-right-tab]').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
+    btn.classList.add('active');
+    const target = document.getElementById(btn.dataset.rightTab);
+    if (target) target.classList.add('active');
   });
 });
 
