@@ -90,7 +90,7 @@
         <div class="card-title"><span>Походка</span></div>
 
         <div class="btn-row" style="margin-bottom: 7px;">
-          <button class="gait-btn active-tab" data-gait="walk">WALK</button>
+          <button class="gait-btn active-tab" data-gait="push">PUSH</button>
           <button class="gait-btn" data-gait="trot">TROT</button>
           <button class="gait-btn" data-gait="creep">CREEP</button>
         </div>
@@ -98,25 +98,25 @@
         <div class="control-row">
           <div class="label-line">
             <span>Период T<sub>ц</sub></span>
-            <span id="val-cycle" class="val-readout">1800 мс</span>
+            <span id="val-cycle" class="val-readout">2000 мс</span>
           </div>
-          <input type="range" id="sl-cycle" min="400" max="3500" step="50" value="1800" />
+          <input type="range" id="sl-cycle" min="400" max="3500" step="50" value="2000" />
         </div>
 
         <div class="control-row">
           <div class="label-line">
             <span>Подъём H<sub>под</sub></span>
-            <span id="val-lift" class="val-readout">30 мм</span>
+            <span id="val-lift" class="val-readout">26 мм</span>
           </div>
-          <input type="range" id="sl-lift" min="5" max="60" step="1" value="30" />
+          <input type="range" id="sl-lift" min="5" max="35" step="1" value="26" />
         </div>
 
         <div class="control-row">
           <div class="label-line">
             <span>Сдвиг ЦМ c<sub>max</sub></span>
-            <span id="val-comshift" class="val-readout">4 мм</span>
+            <span id="val-comshift" class="val-readout">12 мм</span>
           </div>
-          <input type="range" id="sl-comshift" min="0" max="20" step="0.5" value="4" />
+          <input type="range" id="sl-comshift" min="0" max="20" step="0.5" value="12" />
         </div>
       </section>
 
@@ -166,12 +166,12 @@
       <details class="card">
         <summary>Геометрия рамы и лимит φ₀</summary>
         <div class="control-row">
-          <div class="label-line"><span>Полуширина |x<sub>Hi</sub>|</span><span id="val-hipx" class="val-readout">42 мм</span></div>
-          <input type="range" id="sl-hipx" min="0" max="90" step="1" value="42" />
+          <div class="label-line"><span>Полуширина |x<sub>Hi</sub>|</span><span id="val-hipx" class="val-readout">35 мм</span></div>
+          <input type="range" id="sl-hipx" min="0" max="90" step="0.5" value="35" />
         </div>
         <div class="control-row">
-          <div class="label-line"><span>Полудлина |z<sub>Hi</sub>|</span><span id="val-hipz" class="val-readout">65 мм</span></div>
-          <input type="range" id="sl-hipz" min="0" max="110" step="1" value="65" />
+          <div class="label-line"><span>Полудлина |z<sub>Hi</sub>|</span><span id="val-hipz" class="val-readout">47.5 мм</span></div>
+          <input type="range" id="sl-hipz" min="0" max="110" step="0.5" value="47.5" />
         </div>
         <div class="control-row">
           <div class="label-line"><span>Монтажный угол γ₀</span><span id="val-mount" class="val-readout">45°</span></div>
