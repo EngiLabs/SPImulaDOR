@@ -2,6 +2,8 @@
 // SPImulaDOR — Real-Time 2D Canvas Telemetry, Gait Phase & Trajectory Plotter
 // ============================================================================
 
+import { GAIT_TYPES } from './kinematics.js';
+
 export class TelemetryCharts {
   constructor(phaseCanvas, waveCanvas, engine) {
     this.phaseCanvas = phaseCanvas;
@@ -50,6 +52,14 @@ export class TelemetryCharts {
     }
 
     const r = eng.swingRatio;
+    const isPush = eng.gaitType === GAIT_TYPES.PUSH;
+    const slotIntervals = [
+      [0.32, 0.47],
+      [0.47, 0.62],
+      [0.66, 0.81],
+      [0.81, 0.96],
+    ];
+
     for (let i = 0; i < 4; i++) {
       const cfg = eng.legs[i];
       const tel = eng.legTelemetry[i];
@@ -65,29 +75,54 @@ export class TelemetryCharts {
       ctx.fillStyle = '#172033';
       ctx.fillRect(padL, yTop, barW, bh);
 
-      // Highlight Swing interval [0 .. r] in global phase or draw leg's local phase cursor!
-      // Drawing in leg's local phase Phi_i in [0..1]: [0..r] is SWING (accent), [r..1] is STANCE (blue/slate)
-      const swingPx = r * barW;
-      ctx.fillStyle = 'rgba(244, 63, 94, 0.28)';
-      ctx.fillRect(padL, yTop, swingPx, bh);
+      if (isPush) {
+        // [0.00..0.28]: Synchronous 4-foot PUSH propulsion
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.28)';
+        ctx.fillRect(padL, yTop, 0.28 * barW, bh);
 
-      // Sub-highlight 3-phase trapezoid plateau [0.22r .. 0.78r]
-      if (eng.ablations.trapezoidSwing) {
-        ctx.fillStyle = 'rgba(251, 191, 36, 0.25)';
-        ctx.fillRect(padL + 0.22 * swingPx, yTop, 0.56 * swingPx, bh);
+        // CoM shift intervals [0.28..0.32], [0.62..0.66], [0.96..1.00]
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.20)';
+        ctx.fillRect(padL + 0.28 * barW, yTop, 0.04 * barW, bh);
+        ctx.fillRect(padL + 0.62 * barW, yTop, 0.04 * barW, bh);
+        ctx.fillRect(padL + 0.96 * barW, yTop, 0.04 * barW, bh);
+
+        // Individual leg's sequential swing window
+        const slotIdx = eng.pushState ? eng.pushState.order.indexOf(i) : -1;
+        if (slotIdx >= 0) {
+          const [s0, s1] = slotIntervals[slotIdx];
+          ctx.fillStyle = 'rgba(244, 63, 94, 0.34)';
+          ctx.fillRect(padL + s0 * barW, yTop, (s1 - s0) * barW, bh);
+        }
+
+        // Global cycle playhead
+        const curX = padL + eng.phase * barW;
+        ctx.strokeStyle = cfg.color;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(curX, yTop - 1);
+        ctx.lineTo(curX, yTop + bh + 1);
+        ctx.stroke();
+      } else {
+        const swingPx = r * barW;
+        ctx.fillStyle = 'rgba(244, 63, 94, 0.28)';
+        ctx.fillRect(padL, yTop, swingPx, bh);
+
+        if (eng.ablations.trapezoidSwing) {
+          ctx.fillStyle = 'rgba(251, 191, 36, 0.25)';
+          ctx.fillRect(padL + 0.18 * swingPx, yTop, 0.62 * swingPx, bh);
+        }
+
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+        ctx.fillRect(padL + swingPx, yTop, barW - swingPx, bh);
+
+        const curX = padL + tel.legPhase * barW;
+        ctx.strokeStyle = cfg.color;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(curX, yTop - 1);
+        ctx.lineTo(curX, yTop + bh + 1);
+        ctx.stroke();
       }
-
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
-      ctx.fillRect(padL + swingPx, yTop, barW - swingPx, bh);
-
-      // Current local phase playhead
-      const curX = padL + tel.legPhase * barW;
-      ctx.strokeStyle = cfg.color;
-      ctx.lineWidth = 2.2;
-      ctx.beginPath();
-      ctx.moveTo(curX, yTop - 1);
-      ctx.lineTo(curX, yTop + bh + 1);
-      ctx.stroke();
 
       // Status dot (Swing vs Stance)
       ctx.fillStyle = tel.inSwing ? '#fb7185' : '#34d399';

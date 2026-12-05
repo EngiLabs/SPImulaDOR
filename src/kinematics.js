@@ -24,9 +24,10 @@ export const KINEMATICS_CONSTANTS = {
   R_MAX: 132.0,        // mm (from phi axis)
   Y_MIN: -120.0,       // mm
   Y_MAX: -35.0,        // mm
-  HOME_R: 70.0,        // mm — default stance reach R_ст
-  HOME_Y: -80.0,       // mm — default stance height Y_ст
-  SWING_RADIAL_CLEARANCE: 6.0, // mm — Delta R_под during swing
+  HOME_R: 75.0,        // mm — default stance reach R_ст (matches SPInal-cDOR/include/config.h)
+  HOME_Y: -70.0,       // mm — default stance height Y_ст (matches SPInal-cDOR/include/config.h)
+  MAX_STEP_RADIUS_MM: 26.0, // mm — max foot offset from neutral home point
+  SWING_RADIAL_CLEARANCE: 6.0, // mm — outward knee clearance during swing
   EPS: 1e-4,
 };
 
@@ -87,8 +88,8 @@ export function phiMaxFromCalib(c) {
 // Note: In firmware config.h HIP_OFFSET_X/Z = 0, while physical CAD chassis has non-zero hip offsets
 // (as drawn in Fig. 3 of kinematics_article.tex). Users can toggle or adjust these live in UI!
 export const DEFAULT_CHASSIS = {
-  hipOffsetX: 42.0, // mm half-width to hip phi-axis (set 0 to match raw config.h)
-  hipOffsetZ: 65.0, // mm half-length to hip phi-axis (set 0 to match raw config.h)
+  hipOffsetX: 35.0, // mm half-width to hip phi-axis (matches SPInal-cDOR/include/config.h)
+  hipOffsetZ: 47.5, // mm half-length to hip phi-axis (matches SPInal-cDOR/include/config.h)
   bodyThicknessY: 28.0, // mm visual rectangular body thickness
   mountAngleDeg: 45.0,  // deg neutral phi=0 mounting angle relative to lateral side face
 };
@@ -178,38 +179,38 @@ export function buildLegConfigs(
 }
 
 export const GAIT_TYPES = {
-  WALK: 0,
+  PUSH: 0,
   TROT: 1,
   CREEP: 2,
 };
 
 export const GAIT_PRESETS = {
-  walk: {
-    id: GAIT_TYPES.WALK,
-    name: 'WALK (Обычный шаг)',
-    cycleMs: 1800,
-    swingRatio: 0.25,
-    liftMm: 30.0,
-    comShiftMm: 4.0,
-    offsets: { [LEG_ID.RB]: 0.0, [LEG_ID.RF]: 0.25, [LEG_ID.LB]: 0.50, [LEG_ID.LF]: 0.75 },
+  push: {
+    id: GAIT_TYPES.PUSH,
+    name: 'PUSH (Проталкивание 4+1)',
+    cycleMs: 2000,
+    swingRatio: 0.15,
+    liftMm: 26.0,
+    comShiftMm: 12.0,
+    offsets: { [LEG_ID.RB]: 0.0, [LEG_ID.RF]: 0.75, [LEG_ID.LB]: 0.50, [LEG_ID.LF]: 0.25 },
   },
   trot: {
     id: GAIT_TYPES.TROT,
     name: 'TROT (Диагональная рысь)',
-    cycleMs: 1200,
+    cycleMs: 900,
     swingRatio: 0.50,
-    liftMm: 30.0,
+    liftMm: 26.0,
     comShiftMm: 0.0,
     offsets: { [LEG_ID.LF]: 0.0, [LEG_ID.RB]: 0.0, [LEG_ID.RF]: 0.50, [LEG_ID.LB]: 0.50 },
   },
   creep: {
     id: GAIT_TYPES.CREEP,
-    name: 'CREEP (Медленный крадущийся)',
-    cycleMs: 2200,
+    name: 'CREEP (Волновой крадущийся)',
+    cycleMs: 2000,
     swingRatio: 0.25,
-    liftMm: 30.0,
-    comShiftMm: 6.0,
-    offsets: { [LEG_ID.LF]: 0.0, [LEG_ID.RF]: 0.25, [LEG_ID.LB]: 0.50, [LEG_ID.RB]: 0.75 },
+    liftMm: 26.0,
+    comShiftMm: 12.0,
+    offsets: { [LEG_ID.RB]: 0.0, [LEG_ID.RF]: 0.75, [LEG_ID.LB]: 0.50, [LEG_ID.LF]: 0.25 },
   },
 };
 
@@ -226,7 +227,16 @@ export const GAIT_LIMITS = {
   MAX_VX_MMS: 120.0,
   MAX_VZ_MMS: 120.0,
   MAX_OMEGA_RADS: 1.2,
-  MAX_DELTA_PHI_RAD: 0.30, // ~17.2 deg
+  PUSH_DUTY_RATIO: 0.28,
+  MAX_COM_SHIFT_MM: 20.0,
+  MAX_SWING_SPEED_MMS: 205.0,
+  MAX_DELTA_PHI_RAD: 0.32,
+  MIN_TANG_SHARE: 0.68,
+  MAX_PHI_SWING_RADS: 1.85,
+  MAX_RADIAL_SWING_MMS: 160.0,
+  FS90_SLEW_RADS: 2.80,       // ~160 deg/s physical loaded slew rate of analog FS90 on phi
+  BETA_SLEW_RADS: 5.20,       // ~298 deg/s physical loaded slew rate of FS90 on light tibia
+  ALPHA_SLEW_RADS: 9.50,      // ~544 deg/s physical loaded slew rate of digital coreless JX PDI-2010MG
   ACCEL_MMS2: 300.0,
   ANG_ACCEL_RADS2: 3.0,
   SUBOPERATION_TICK_S: 0.020, // 20 ms = 50 Hz firmware loop
@@ -236,25 +246,44 @@ export function clamp(val, lo, hi) {
   return Math.max(lo, Math.min(hi, val));
 }
 
-// Cubic Hermite polynomial h(u) = 3u^2 - 2u^3, eq. (5.6)
+// Cubic Hermite polynomial h(u) = 3u^2 - 2u^3
 export function smoothstep01(u) {
   if (u <= 0.0) return 0.0;
   if (u >= 1.0) return 1.0;
   return u * u * (3.0 - 2.0 * u);
 }
 
-// 3-phase trapezoidal swing lift L(u), eq. (5.6):
-// [0..0.22] lift up -> [0.22..0.78] plateau in air -> [0.78..1.0] vertical touch-down
-export function swingLiftTrapezoid(u) {
-  if (u <= 0.0 || u >= 1.0) return 0.0;
-  if (u < 0.22) return smoothstep01(u / 0.22);
-  if (u < 0.78) return 1.0;
-  return 1.0 - smoothstep01((u - 0.78) / 0.22);
+// C1 rounded-linear ramp on [0..1]: f(0)=0, f(0.5)=0.5, f(1)=1, peak vel = 1.18x avg
+export function roundedRamp01(u) {
+  if (u <= 0.0) return 0.0;
+  if (u >= 1.0) return 1.0;
+  const B = 0.15;
+  const DENOM = 2.0 * B * (1.0 - B);
+  if (u < B) return (u * u) / DENOM;
+  if (u > 1.0 - B) {
+    const d = 1.0 - u;
+    return 1.0 - (d * d) / DENOM;
+  }
+  return (u - 0.5 * B) / (1.0 - B);
 }
 
-// Swing horizontal sweep interpolation h_phi(u), eq. (5.6): active on [0.12..0.85]
+export function swingLiftTrapezoid(u) {
+  if (u <= 0.0 || u >= 1.0) return 0.0;
+  if (u < 0.18) return smoothstep01(u / 0.18);
+  if (u < 0.80) return 1.0;
+  return 1.0 - smoothstep01((u - 0.80) / 0.20);
+}
+
 export function swingSweepHermite(u) {
-  return smoothstep01((u - 0.12) / 0.73);
+  return roundedRamp01((u - 0.08) / 0.72);
+}
+
+export function creepComWave(p) {
+  if (p < 0.04) return -1.0 + 2.0 * smoothstep01((p + 0.04) / 0.08);
+  if (p < 0.46) return 1.0;
+  if (p < 0.54) return 1.0 - 2.0 * smoothstep01((p - 0.46) / 0.08);
+  if (p < 0.96) return -1.0;
+  return -1.0 + 2.0 * smoothstep01((p - 0.96) / 0.08);
 }
 
 // Legacy sin^2(pi*u) profile for ablation comparison
@@ -320,12 +349,50 @@ export function bodyToLeg(legCfg, bodyPt) {
   };
 }
 
-export function getNeutralFootBody(legCfg, phi0, R = KINEMATICS_CONSTANTS.HOME_R) {
+export function getNeutralFootBody(legCfg, phi0 = 0.0, R = KINEMATICS_CONSTANTS.HOME_R) {
   const gamma = legCfg.gamma0Rad + phi0;
   return {
     x: legCfg.hipX + legCfg.s * R * Math.cos(gamma),
     z: legCfg.hipZ + R * Math.sin(gamma),
   };
+}
+
+export function se2FootFromNeutral(legCfg, tau, dX, dZ, dPsi) {
+  const n = getNeutralFootBody(legCfg, 0.0);
+  const ang = tau * dPsi;
+  const c = Math.cos(ang);
+  const s = Math.sin(ang);
+  let k1 = tau;
+  let k2 = 0.0;
+  if (Math.abs(dPsi) > 1e-4) {
+    k1 = s / dPsi;
+    k2 = (1.0 - c) / dPsi;
+  }
+  return {
+    x: (n.x * c - n.z * s) + (k1 * dX - k2 * dZ),
+    z: (n.x * s + n.z * c) + (k1 * dZ + k2 * dX),
+  };
+}
+
+export function computeAnalyticalStepLambda(mathLegs, rawDx, rawDz, rawDpsi, swingSec, comMargin) {
+  const maxHalfByReach = clamp(
+    KINEMATICS_CONSTANTS.MAX_STEP_RADIUS_MM - 0.71 * comMargin,
+    10.0,
+    KINEMATICS_CONSTANTS.MAX_STEP_RADIUS_MM
+  );
+  const maxHalfBySpeed = (0.36 * swingSec * GAIT_LIMITS.MAX_SWING_SPEED_MMS) / 1.18;
+  const limitR = Math.min(maxHalfByReach, maxHalfBySpeed);
+
+  let maxDistSq = 0.0;
+  for (let leg = 0; leg < 4; leg++) {
+    const n = getNeutralFootBody(mathLegs[leg], 0.0);
+    const hx = 0.5 * (rawDx - rawDpsi * n.z);
+    const hz = 0.5 * (rawDz + rawDpsi * n.x);
+    const d2 = hx * hx + hz * hz;
+    if (d2 > maxDistSq) maxDistSq = d2;
+  }
+  if (maxDistSq <= limitR * limitR || maxDistSq < 1e-6) return 1.0;
+  return limitR / Math.sqrt(maxDistSq);
 }
 
 export function getTangentVector(legCfg, phi) {
@@ -336,20 +403,21 @@ export function getTangentVector(legCfg, phi) {
   };
 }
 
-export function footPointInWorkspace(legCfg, fx, fz, centerPhi0, comMargin = 0, maxDeltaPhi = GAIT_LIMITS.MAX_DELTA_PHI_RAD) {
+export function evalFootLegPolar(legCfg, fx, fz, centerPhi0, comMargin = 0, maxDeltaPhi = GAIT_LIMITS.MAX_DELTA_PHI_RAD) {
   const lp = bodyToLeg(legCfg, { x: fx, y: 0, z: fz });
   const r = Math.hypot(lp.x, lp.z);
-  if (r < KINEMATICS_CONSTANTS.R_MIN + comMargin || r > KINEMATICS_CONSTANTS.R_MAX - comMargin) {
-    return false;
-  }
   const phi = Math.atan2(lp.x, lp.z);
-  if (phi < legCfg.phiMinRad || phi > legCfg.phiMaxRad) {
-    return false;
-  }
-  if (Math.abs(phi - centerPhi0) > maxDeltaPhi) {
-    return false;
-  }
-  return true;
+  const ok =
+    r >= 52.0 + comMargin &&
+    r <= 128.0 - comMargin &&
+    phi >= legCfg.phiMinRad &&
+    phi <= legCfg.phiMaxRad &&
+    Math.abs(phi - centerPhi0) <= maxDeltaPhi;
+  return { ok, phi, r };
+}
+
+export function footPointInWorkspace(legCfg, fx, fz, centerPhi0, comMargin = 0, maxDeltaPhi = GAIT_LIMITS.MAX_DELTA_PHI_RAD) {
+  return evalFootLegPolar(legCfg, fx, fz, centerPhi0, comMargin, maxDeltaPhi).ok;
 }
 
 //=============================================================================
@@ -510,28 +578,42 @@ export function solveLegSteerAndSweep(legCfg, wx, wz, currPhi0, stanceTimeS, opt
     const nx = wx / speedNorm;
     const nz = wz / speedNorm;
 
-    // Collinearity of tangent tau(phi) = (-s_i * sin(gamma0 + phi), cos(gamma0 + phi)) with (nx, nz)
-    const gammaTarget = Math.atan2(-legCfg.s * nx, nz);
-    psi1 = wrapPi(gammaTarget - legCfg.gamma0Rad);
-    psi2 = wrapPi(psi1 + K_PI);
+    // At phi0 = 0 on the 45-deg X-chassis, check tangential projection |u . tau(0)|.
+    // Keep natural symmetric X-stance (phi0 = 0) whenever |u . tau(0)| >= MIN_TANG_SHARE (0.68),
+    // which holds for pure forward/backward (0.707), pure crab (0.707), and yaw in place (~1.0),
+    // steering minimally away from 0 only during ~45-deg diagonal crab where |u . tau(0)| -> 0.
+    const tau0 = getTangentVector(legCfg, 0.0);
+    const align0 = Math.abs(nx * tau0.x + nz * tau0.z);
 
-    const lo = clamp(legCfg.phiMinRad + sweepMargin, -maxSteerPhi, maxSteerPhi);
-    const hi = clamp(legCfg.phiMaxRad - sweepMargin, -maxSteerPhi, maxSteerPhi);
+    if (align0 >= GAIT_LIMITS.MIN_TANG_SHARE) {
+      targetPhi0 = 0.0;
+    } else {
+      const MAX_DEV_RAD = 0.82303; // acos(0.68)
+      const gammaTarget = Math.atan2(-legCfg.s * nx, nz);
+      psi1 = wrapPi(gammaTarget - legCfg.gamma0Rad);
+      psi2 = wrapPi(psi1 + K_PI);
 
-    const c1 = clamp(psi1, lo, hi);
-    const c2 = clamp(psi2, lo, hi);
+      const lo = clamp(legCfg.phiMinRad + sweepMargin, -maxSteerPhi, maxSteerPhi);
+      const hi = clamp(legCfg.phiMaxRad - sweepMargin, -maxSteerPhi, maxSteerPhi);
 
-    const t1 = getTangentVector(legCfg, c1);
-    const t2 = getTangentVector(legCfg, c2);
+      const minShift = (psi) => {
+        let raw = 0.0;
+        if (psi > MAX_DEV_RAD) raw = psi - MAX_DEV_RAD;
+        if (psi < -MAX_DEV_RAD) raw = psi + MAX_DEV_RAD;
+        return clamp(raw, lo, hi);
+      };
 
-    const splayBonus1 = (enableSplay && (c1 * legCfg.p > 0.0)) ? 0.02 : 0.0;
-    const splayBonus2 = (enableSplay && (c2 * legCfg.p > 0.0)) ? 0.02 : 0.0;
+      const c1 = minShift(psi1);
+      const c2 = minShift(psi2);
 
-    // eq. (5.4)
-    const score1 = Math.abs(nx * t1.x + nz * t1.z) - 0.08 * Math.abs(c1 - currPhi0) + splayBonus1;
-    const score2 = Math.abs(nx * t2.x + nz * t2.z) - 0.08 * Math.abs(c2 - currPhi0) + splayBonus2;
+      const t1 = getTangentVector(legCfg, c1);
+      const t2 = getTangentVector(legCfg, c2);
 
-    targetPhi0 = score1 >= score2 ? c1 : c2;
+      const score1 = Math.abs(nx * t1.x + nz * t1.z) - 0.15 * Math.abs(c1) - 0.05 * Math.abs(c1 - currPhi0);
+      const score2 = Math.abs(nx * t2.x + nz * t2.z) - 0.15 * Math.abs(c2) - 0.05 * Math.abs(c2 - currPhi0);
+
+      targetPhi0 = score1 >= score2 ? c1 : c2;
+    }
   } else {
     targetPhi0 = 0.0;
   }
